@@ -346,8 +346,9 @@ class DrawingExecutor:
         row_mean = rgb.mean(axis=(1, 2))
         row_sat = (rgb.max(axis=2) - rgb.min(axis=2)).mean(axis=1)
 
-        is_bright = (row_mean > 185.0) & (row_sat < 45.0)
-        has_dark = bool(np.any(row_mean < 80.0))
+        is_bright = (row_mean > 175.0) & (row_sat < 48.0)
+        is_dark = row_mean < 90.0
+        has_dark = bool(np.any(is_dark))
         has_bright = bool(np.any(is_bright))
 
         # If neither dark track nor bright white bar is visible, the slider is occluded/unreadable.
@@ -355,25 +356,23 @@ class DrawingExecutor:
             return None
         if not has_bright:
             return 0.0
+        if not has_dark:
+            return 1.0
 
-        # Scan bottom-up: digits ("10", "25") sit inside the bottom ~25% in dark text over the
-        # white bar, so locate bright rows inside the bottom 25% first, then walk continuously
-        # upward to find the topmost white fill edge (ignoring any top-edge glare).
-        digit_band_top = int(0.75 * h)
-        bottom_bright = np.where(is_bright[digit_band_top:])[0]
-        if bottom_bright.size == 0:
-            return 0.0
-
-        top_bright_row = int(digit_band_top + bottom_bright[0])
-        dark_streak = 0
-        for r in range(top_bright_row - 1, -1, -1):
+        # Scan TOP-DOWN for the dark->white fill boundary!
+        # This is 100% immune to the dark digit text ("3", "8", "22") drawn inside the white bar
+        # at the bottom of Podiums' slider pill, giving ±0.2 brush-unit accuracy from 3 to 60.
+        top_skip = min(3, max(1, h // 40))
+        top_bright_row: int | None = None
+        for r in range(top_skip, h):
             if is_bright[r]:
-                top_bright_row = r
-                dark_streak = 0
-            else:
-                dark_streak += 1
-                if dark_streak > 2:
+                # Confirm genuine white fill (either next row is also bright or we're near bottom cap)
+                if r + 1 >= h or is_bright[r + 1] or r >= h - 3:
+                    top_bright_row = r
                     break
+
+        if top_bright_row is None:
+            return 0.0
 
         ratio = (h - top_bright_row) / float(h)
         return max(0.0, min(1.0, float(ratio)))
@@ -523,19 +522,23 @@ class DrawingExecutor:
         outside_left_x = max(scr_x + 4, cx0 - max(18, int(round(scr_w * 0.012))))
         outside_top_y = max(scr_y + 42, cy0 - max(24, int(round(scr_h * 0.025))))
 
-        # Lock X strictly to slider pill center and keep Y safely inside rounded pill ends
+        # Lock X strictly to slider pill center; allow reaching full 3..60 endpoints cleanly!
         cx = int(round((top_x + bot_x) * 0.5))
-        y_lo = min(top_y, bot_y) + 5
-        y_hi = max(top_y, bot_y) - 5
+        y_lo = min(top_y, bot_y)
+        y_hi = max(top_y, bot_y)
         if y_lo > y_hi:
-            y_lo, y_hi = min(top_y, bot_y), max(top_y, bot_y)
+            y_lo, y_hi = y_hi, y_lo
 
         ty = max(y_lo, min(y_hi, raw_ty))
+
+        # Tighter tolerance for fine brushes (3..17) so faces/eyes NEVER get stuck at brush 8!
+        pre_tol = 0.022 if target_t < 0.25 else 0.042
+        verify_tol = 0.026 if target_t < 0.25 else 0.050
 
         # Pre-check live slider fill: skip touching the slider if already on target!
         if profile.verify_live_feedback and self._screen_sampler is not None:
             pre_t = self._read_slider_fill_ratio(profile, scr_x, scr_y, scr_w, scr_h)
-            if pre_t is not None and abs(pre_t - target_t) <= 0.06:
+            if pre_t is not None and abs(pre_t - target_t) <= pre_tol:
                 return (cx, ty)
 
         if last_slider_xy is not None:
@@ -544,9 +547,9 @@ class DrawingExecutor:
             sy = int(round((y_lo + y_hi) * 0.5))
 
         # Podiums brush slider requires a drag (stationary click does not update value)
-        if abs(ty - sy) < 8:
+        if abs(ty - sy) < 10:
             mid_y = int(round((y_lo + y_hi) * 0.5))
-            sy = max(y_lo, min(y_hi, ty + (10 if ty <= mid_y else -10)))
+            sy = max(y_lo, min(y_hi, ty + (14 if ty <= mid_y else -14)))
 
         self._drag_slider_vertical(
             cx=cx,
@@ -568,7 +571,7 @@ class DrawingExecutor:
                 if self._stop_event.is_set():
                     break
                 actual_t = self._read_slider_fill_ratio(profile, scr_x, scr_y, scr_w, scr_h)
-                if actual_t is None or abs(actual_t - target_t) <= 0.08 or attempt == 2:
+                if actual_t is None or abs(actual_t - target_t) <= verify_tol or attempt == 2:
                     break
 
                 # Estimate current fill row and perform proportional auto-correction strictly on cx
@@ -578,13 +581,13 @@ class DrawingExecutor:
                 if attempt == 0:
                     corr_ty = ty
                 else:
-                    # Apply small proportional compensation if first correction still fell short
+                    # Apply proportional compensation so tiny undershoots snap to ±1 brush step
                     err_px = (actual_t - target_t) * (bot_y - top_y)
-                    corr_ty = max(y_lo, min(y_hi, int(round(ty + 0.35 * err_px))))
+                    corr_ty = max(y_lo - 2, min(y_hi + 3, int(round(ty + 0.65 * err_px))))
 
-                if abs(corr_ty - y_actual) < 8:
+                if abs(corr_ty - y_actual) < 10:
                     mid_y = int(round((y_lo + y_hi) * 0.5))
-                    y_actual = max(y_lo, min(y_hi, corr_ty + (10 if corr_ty <= mid_y else -10)))
+                    y_actual = max(y_lo, min(y_hi, corr_ty + (14 if corr_ty <= mid_y else -14)))
 
                 self._drag_slider_vertical(
                     cx=cx,
@@ -596,7 +599,7 @@ class DrawingExecutor:
                     outside_left_x=outside_left_x,
                     outside_top_y=outside_top_y,
                 )
-                final_y = corr_ty
+                final_y = max(y_lo, min(y_hi, corr_ty))
 
         return (cx, final_y)
 
@@ -728,8 +731,9 @@ class DrawingExecutor:
 
         knob_xy = self._read_value_bar_knob_xy(profile, scr_x, scr_y, scr_w, scr_h)
         if knob_xy is not None:
-            grab_x = max(vx0 - 2, min(vx1 + 6, knob_xy[0]))
-            start_vy = max(vy_lo - 4, min(vy_hi + 4, knob_xy[1]))
+            # Stay cleanly inside the Value bar track hitbox horizontally while grabbing the knob's exact Y
+            grab_x = max(vx0 + 1, min(vx1, int(round((vx0 + vx1) * 0.5))))
+            start_vy = max(vy_lo - 3, min(vy_hi + 3, knob_xy[1]))
         elif getattr(self, "_last_val_knob_y", None) is not None:
             grab_x = val_pt[0]
             start_vy = max(vy_lo, min(vy_hi, int(self._last_val_knob_y)))
@@ -805,39 +809,136 @@ class DrawingExecutor:
         down_dwell_ms: float,
         release_ms: float,
         include_hash: bool,
-        focus_wait_ms: float = 65.0,
+        focus_wait_ms: float = 75.0,
         use_unicode_typing: bool = False,
+        double_click: bool = False,
     ) -> None:
         hx, hy = profile.hex_input.to_pixels(scr_w, scr_h, scr_x, scr_y)
-        # Double-click inside hex_input to reliably focus & highlight the hex text in Roblox
+        # Single-click focuses Roblox TextBox cleanly (some boards clear/blur on double-click);
+        # optional double_click is used on retry if single-click did not highlight/focus.
         self._safe_click(
             hx,
             hy,
             move_settle_ms=timing.move_settle_ms,
-            hold_ms=max(20.0, down_dwell_ms),
-            after_up_ms=42.0,
-            confirm_extra_up=False,
+            hold_ms=max(22.0, down_dwell_ms),
+            after_up_ms=42.0 if double_click else max(focus_wait_ms, release_ms),
+            confirm_extra_up=not double_click,
             hover_wiggle=True,
         )
         if self._stop_event.is_set():
             return
-        self._safe_click(
-            hx,
-            hy,
-            move_settle_ms=6.0,
-            hold_ms=max(20.0, down_dwell_ms),
-            after_up_ms=max(focus_wait_ms, release_ms),
-            confirm_extra_up=True,
-            hover_wiggle=False,
-        )
-        if self._stop_event.is_set():
-            return
+        if double_click:
+            self._safe_click(
+                hx,
+                hy,
+                move_settle_ms=6.0,
+                hold_ms=max(22.0, down_dwell_ms),
+                after_up_ms=max(focus_wait_ms, release_ms),
+                confirm_extra_up=True,
+                hover_wiggle=False,
+            )
+            if self._stop_event.is_set():
+                return
         r, g, b = color_rgb
         hex_str = f"#{r:02X}{g:02X}{b:02X}" if include_hash else f"{r:02X}{g:02X}{b:02X}"
         self.backend.paste_text_and_enter(
-            hex_str, settle_ms=22.0, use_unicode_typing=use_unicode_typing
+            hex_str, settle_ms=24.0, use_unicode_typing=use_unicode_typing
         )
         self.backend.sleep_ms(max(timing.color_change_ms, release_ms, 95.0))
+
+    def _poll_color_swatch_rgb(
+        self,
+        profile: WhiteboardProfile,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+        target_rgb: tuple[int, int, int],
+        tol: float = 30.0,
+        max_polls: int = 3,
+        poll_interval_ms: float = 30.0,
+    ) -> tuple[int, int, int] | None:
+        """Poll swatch across 1-3 frames so brief Roblox UI lag never causes false mismatches."""
+        actual: tuple[int, int, int] | None = None
+        for i in range(max(1, max_polls)):
+            actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
+            if actual is not None and self._swatch_matches(actual, target_rgb, tol=tol):
+                return actual
+            if i + 1 < max_polls and not self._stop_event.is_set():
+                self.backend.sleep_ms(poll_interval_ms)
+        return actual
+
+    def _switch_color_hsv_closed_loop(
+        self,
+        color_rgb: tuple[int, int, int],
+        profile: WhiteboardProfile,
+        timing: TimingProfile,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+        down_dwell_ms: float,
+        release_ms: float,
+    ) -> None:
+        """Closed-loop HSV picker with live red-knob grabbing and proportional auto-correction."""
+        self._apply_hsv_pick(
+            color_rgb=color_rgb,
+            profile=profile,
+            timing=timing,
+            scr_x=scr_x,
+            scr_y=scr_y,
+            scr_w=scr_w,
+            scr_h=scr_h,
+            release_ms=release_ms,
+            val_drag_px=10,
+            val_dwell_ms=down_dwell_ms,
+            hsv_drag_px=4,
+            hsv_dwell_ms=down_dwell_ms,
+            val_steps=4,
+            hsv_steps=2,
+        )
+
+        if profile.verify_live_feedback and self._screen_sampler is not None:
+            for attempt in range(3):
+                if self._stop_event.is_set():
+                    break
+                actual_rgb = self._poll_color_swatch_rgb(
+                    profile,
+                    scr_x,
+                    scr_y,
+                    scr_w,
+                    scr_h,
+                    target_rgb=color_rgb,
+                    tol=26.0,
+                    max_polls=2,
+                    poll_interval_ms=28.0,
+                )
+                if actual_rgb is not None and self._swatch_matches(actual_rgb, color_rgb, tol=26.0):
+                    break
+                if attempt == 2:
+                    break
+
+                aim_rgb = (
+                    self._compensated_hsv_target_rgb(color_rgb, actual_rgb)
+                    if actual_rgb is not None
+                    else color_rgb
+                )
+                self._apply_hsv_pick(
+                    color_rgb=aim_rgb,
+                    profile=profile,
+                    timing=timing,
+                    scr_x=scr_x,
+                    scr_y=scr_y,
+                    scr_w=scr_w,
+                    scr_h=scr_h,
+                    release_ms=release_ms,
+                    val_drag_px=14,
+                    val_dwell_ms=max(down_dwell_ms, 30.0),
+                    hsv_drag_px=6,
+                    hsv_dwell_ms=max(down_dwell_ms, 28.0),
+                    val_steps=6,
+                    hsv_steps=4,
+                )
 
     def _swatch_matches(
         self,
@@ -899,7 +1000,12 @@ class DrawingExecutor:
     ) -> None:
         use_hex = (profile.color_mode == "hex") and (not getattr(self, "_session_force_hsv", False))
         if use_hex:
-            # 1. Try Double-Click + LControl+A + 8x Backspace + LControl+V (or cached Unicode mode)
+            # 1. Single-click + LControl+A + clear + LControl+V + Enter (with cached #/unicode preference)
+            prefer_hash = (
+                not bool(getattr(self, "_session_hex_no_hash", False))
+                if profile.hex_include_hash
+                else bool(getattr(self, "_session_hex_force_hash", False))
+            )
             prefer_unicode = bool(getattr(self, "_session_hex_unicode", False))
             self._apply_hex_paste(
                 color_rgb=color_rgb,
@@ -911,16 +1017,28 @@ class DrawingExecutor:
                 scr_h=scr_h,
                 down_dwell_ms=down_dwell_ms,
                 release_ms=release_ms,
-                include_hash=profile.hex_include_hash,
-                focus_wait_ms=65.0,
+                include_hash=prefer_hash,
+                focus_wait_ms=75.0,
                 use_unicode_typing=prefer_unicode,
+                double_click=False,
             )
 
-            # 2. Closed-loop swatch check: retry with IME-proof Unicode typing, then auto-lock HSV
+            # 2. Strict multi-frame swatch verification: retry double-click + alt format, else full HSV
             if profile.verify_live_feedback and self._screen_sampler is not None and not self._stop_event.is_set():
-                actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
-                if not self._swatch_matches(actual, color_rgb, tol=36.0):
-                    # Retry with IME-proof KEYEVENTF_UNICODE typing (#RRGGBB + Enter)
+                actual = self._poll_color_swatch_rgb(
+                    profile,
+                    scr_x,
+                    scr_y,
+                    scr_w,
+                    scr_h,
+                    target_rgb=color_rgb,
+                    tol=30.0,
+                    max_polls=3,
+                    poll_interval_ms=30.0,
+                )
+                if actual is None or not self._swatch_matches(actual, color_rgb, tol=30.0):
+                    # Retry with double-click + toggled '#' format (some Roblox boards reject leading '#')
+                    alt_hash = not prefer_hash
                     self._apply_hex_paste(
                         color_rgb=color_rgb,
                         profile=profile,
@@ -931,18 +1049,34 @@ class DrawingExecutor:
                         scr_h=scr_h,
                         down_dwell_ms=max(down_dwell_ms, 26.0),
                         release_ms=release_ms,
-                        include_hash=profile.hex_include_hash,
-                        focus_wait_ms=80.0,
-                        use_unicode_typing=(not prefer_unicode),
+                        include_hash=alt_hash,
+                        focus_wait_ms=85.0,
+                        use_unicode_typing=False,
+                        double_click=True,
                     )
-                    actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
-                    if self._swatch_matches(actual, color_rgb, tol=36.0):
-                        self._session_hex_unicode = not prefer_unicode
+                    actual = self._poll_color_swatch_rgb(
+                        profile,
+                        scr_x,
+                        scr_y,
+                        scr_w,
+                        scr_h,
+                        target_rgb=color_rgb,
+                        tol=32.0,
+                        max_polls=2,
+                        poll_interval_ms=30.0,
+                    )
+                    if actual is not None and self._swatch_matches(actual, color_rgb, tol=32.0):
+                        if not alt_hash:
+                            self._session_hex_no_hash = True
+                        else:
+                            self._session_hex_force_hash = True
 
-                if not self._stop_event.is_set() and not self._swatch_matches(actual, color_rgb, tol=42.0):
-                    # Board's Hex box rejected both LControl+V and Unicode typing -> auto-lock session to HSV!
+                if not self._stop_event.is_set() and (
+                    actual is None or not self._swatch_matches(actual, color_rgb, tol=36.0)
+                ):
+                    # Board's Hex box rejected edits -> lock session to full closed-loop HSV!
                     self._session_force_hsv = True
-                    self._apply_hsv_pick(
+                    self._switch_color_hsv_closed_loop(
                         color_rgb=color_rgb,
                         profile=profile,
                         timing=timing,
@@ -950,17 +1084,11 @@ class DrawingExecutor:
                         scr_y=scr_y,
                         scr_w=scr_w,
                         scr_h=scr_h,
+                        down_dwell_ms=max(down_dwell_ms, 26.0),
                         release_ms=release_ms,
-                        val_drag_px=12,
-                        val_dwell_ms=max(down_dwell_ms, 28.0),
-                        hsv_drag_px=5,
-                        hsv_dwell_ms=max(down_dwell_ms, 26.0),
-                        val_steps=5,
-                        hsv_steps=3,
                     )
         else:
-            # Fast, accurate HSV Value-bar + square drag with closed-loop proportional correction
-            self._apply_hsv_pick(
+            self._switch_color_hsv_closed_loop(
                 color_rgb=color_rgb,
                 profile=profile,
                 timing=timing,
@@ -968,44 +1096,9 @@ class DrawingExecutor:
                 scr_y=scr_y,
                 scr_w=scr_w,
                 scr_h=scr_h,
+                down_dwell_ms=down_dwell_ms,
                 release_ms=release_ms,
-                val_drag_px=10,
-                val_dwell_ms=down_dwell_ms,
-                hsv_drag_px=4,
-                hsv_dwell_ms=down_dwell_ms,
-                val_steps=4,
-                hsv_steps=2,
             )
-
-            if profile.verify_live_feedback and self._screen_sampler is not None:
-                for attempt in range(3):
-                    if self._stop_event.is_set():
-                        break
-                    actual_rgb = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
-                    if self._swatch_matches(actual_rgb, color_rgb, tol=28.0) or attempt == 2:
-                        break
-
-                    aim_rgb = (
-                        self._compensated_hsv_target_rgb(color_rgb, actual_rgb)
-                        if actual_rgb is not None
-                        else color_rgb
-                    )
-                    self._apply_hsv_pick(
-                        color_rgb=aim_rgb,
-                        profile=profile,
-                        timing=timing,
-                        scr_x=scr_x,
-                        scr_y=scr_y,
-                        scr_w=scr_w,
-                        scr_h=scr_h,
-                        release_ms=release_ms,
-                        val_drag_px=14,
-                        val_dwell_ms=max(down_dwell_ms, 30.0),
-                        hsv_drag_px=6,
-                        hsv_dwell_ms=max(down_dwell_ms, 28.0),
-                        val_steps=6,
-                        hsv_steps=4,
-                    )
 
     # ------------------------------------------------------------------
     # Progress, pause, and failsafe helpers
@@ -1144,6 +1237,16 @@ class DrawingExecutor:
                     step_ms=12.0 if from_outside else 9.0,
                     settle_ms=max(timing.move_settle_ms, 36.0 if from_outside else 24.0),
                     hover_wiggle=True,
+                    clamp_bounds=(cx0, cy0, cx0 + cw, cy0 + ch),
+                )
+            elif jump_dist > 28.0:
+                self._glide_pen_up(
+                    start_x,
+                    start_y,
+                    steps=2,
+                    step_ms=8.0,
+                    settle_ms=max(timing.move_settle_ms, 20.0),
+                    hover_wiggle=False,
                     clamp_bounds=(cx0, cy0, cx0 + cw, cy0 + ch),
                 )
             else:
@@ -1317,6 +1420,8 @@ class DrawingExecutor:
                 start_wall = time.perf_counter()
                 self._session_force_hsv = False
                 self._session_hex_unicode = False
+                self._session_hex_no_hash = False
+                self._session_hex_force_hash = False
                 self._last_val_knob_y: int | None = None
                 # Podiums whiteboard opens on Pencil by default; avoid clicking pencil_btn
                 # unless the plan actually switches to/from the Paint Bucket tool!

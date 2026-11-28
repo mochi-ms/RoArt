@@ -28,8 +28,8 @@ def default_podiums_profile() -> WhiteboardProfile:
         pencil_btn=NormalizedPoint(0.5161, 0.4337),
         eraser_btn=NormalizedPoint(0.5161, 0.4887),
         bucket_btn=NormalizedPoint(0.5161, 0.5437),
-        slider_top=NormalizedPoint(0.2363, 0.3906),
-        slider_bottom=NormalizedPoint(0.2363, 0.5868),
+        slider_top=NormalizedPoint(0.2349, 0.3767),
+        slider_bottom=NormalizedPoint(0.2349, 0.5990),
         brush_min_value=3,
         brush_max_value=60,
         brush_min_diameter_frac=0.0065,
@@ -100,14 +100,24 @@ class ProfileStore:
             schema_v = int(raw.get("schema_version", 1))
             profiles = dict(builtins)
             for name, pdata in raw.get("profiles", {}).items():
-                if schema_v < 5 and name == "Podiums 16:9 (Default)":
+                if schema_v < 6 and name == "Podiums 16:9 (Default)":
                     continue
                 prof = WhiteboardProfile.from_dict(pdata)
-                if schema_v < 5:
+                if schema_v < 6:
                     if "Podiums" in name:
                         prof.color_mode = "hsv"
                         prof.use_bucket_bg = False
                         prof.verify_live_feedback = True
+                        # Expand old inset-shrunk brush slider endpoints (which capped min brush at ~8!)
+                        span_y = prof.slider_bottom.y - prof.slider_top.y
+                        if 0.16 <= span_y <= 0.21:
+                            pad_y = span_y * 0.068
+                            prof.slider_top = NormalizedPoint(
+                                prof.slider_top.x, max(0.0, prof.slider_top.y - pad_y)
+                            )
+                            prof.slider_bottom = NormalizedPoint(
+                                prof.slider_bottom.x, min(1.0, prof.slider_bottom.y + pad_y)
+                            )
                     prof.monitor_left = 0
                     prof.monitor_top = 0
                     prof.monitor_width = 0
@@ -116,7 +126,7 @@ class ProfileStore:
             active_name = raw.get("active_profile", active_name)
             if active_name not in profiles:
                 active_name = next(iter(profiles))
-            if "timing" in raw and schema_v >= 4:
+            if "timing" in raw and schema_v >= 6:
                 timing = TimingProfile.from_dict(raw["timing"])
             return profiles, active_name, timing
         except Exception:
@@ -130,7 +140,7 @@ class ProfileStore:
     ) -> None:
         self.config_dir.mkdir(parents=True, exist_ok=True)
         payload = {
-            "schema_version": 5,
+            "schema_version": 6,
             "active_profile": active_name,
             "timing": timing.to_dict(),
             "profiles": {name: p.to_dict() for name, p in profiles.items()},

@@ -114,9 +114,9 @@ def test_closed_loop_brush_and_color_auto_retry() -> None:
         x0, y0, x1, y1 = bbox
         w, h = max(1, x1 - x0), max(1, y1 - y0)
         if h <= 20:
-            # Color swatch crop (10x10)
+            # Color swatch crop (10x10): stay stuck black across attempt 1's 2 polls, recover on attempt 2!
             swatch_calls["n"] += 1
-            if swatch_calls["n"] == 1:
+            if swatch_calls["n"] <= 2:
                 return np.full((h, w, 3), (3, 3, 3), dtype=np.uint8)  # stuck black -> triggers retry!
             return np.full((h, w, 3), (225, 55, 65), dtype=np.uint8)  # recovered red!
         if x0 > 900:
@@ -145,7 +145,7 @@ def test_closed_loop_brush_and_color_auto_retry() -> None:
     ])
     res = executor.execute(plan, profile, timing, countdown_s=0.0)
     assert res.state == "finished"
-    assert swatch_calls["n"] == 2  # verified 1 auto-retry on stuck black
+    assert swatch_calls["n"] == 3  # 2 failed polls on attempt 1 + 1 passing poll on retry
     assert slider_calls["n"] == 3  # pre-check + post-drag + 1 auto-retry
     assert knob_calls["n"] == 2  # detected live red Value-bar knob on both attempts
     assert "브러시" in res.current_pass and "#E13741" in res.current_pass
@@ -184,8 +184,9 @@ def test_closed_loop_hex_paste_retry_and_hsv_fallback() -> None:
         x0, y0, x1, y1 = bbox
         w, h = max(1, x1 - x0), max(1, y1 - y0)
         if h <= 20:
+            # First Hex paste is swallowed across all 3 polls; retry with alt format succeeds!
             swatch_calls["n"] += 1
-            if swatch_calls["n"] == 1:
+            if swatch_calls["n"] <= 3:
                 return np.full((h, w, 3), (0, 0, 0), dtype=np.uint8)
             return np.full((h, w, 3), (221, 148, 14), dtype=np.uint8)
         # Brush slider already matches target
@@ -205,8 +206,8 @@ def test_closed_loop_hex_paste_retry_and_hsv_fallback() -> None:
     ])
     res = executor.execute(plan, profile, timing, countdown_s=0.0)
     assert res.state == "finished"
-    assert swatch_calls["n"] == 2
-    assert backend.pasted_texts == ["#DD940E", "#DD940E"]
+    assert swatch_calls["n"] == 4  # 3 failed polls on attempt 1 + 1 passing poll on retry
+    assert backend.pasted_texts == ["#DD940E", "DD940E"]
 
     # Also verify pen-UP hover glide happens BEFORE left_down when returning from Hex box to canvas!
     paste_idx = max(i for i, (_, et, _) in enumerate(backend.events) if et == "paste_text_and_enter")

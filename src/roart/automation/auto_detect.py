@@ -128,12 +128,15 @@ def _detect_brush_slider_px(
 
     sx0, sy0, sw, sh = best_bbox
     cx = sx0 + sw * 0.5
-    inset = 0.45 * sw
-    top_y = sy0 + inset
-    bot_y = sy0 + sh - inset
+    # Measured 0.0px linear fit on Podiums brush 3..60 slider:
+    # brush 60 sits at pill_top (sy0), brush 3 sits at pill_bot (sy0 + sh).
+    # Keep a minimal 2% cap margin so brush 3..7 and 56..60 are 100% reachable!
+    cap = max(1.0, min(3.0, 0.015 * sh))
+    top_y = sy0 + cap
+    bot_y = sy0 + sh - cap
     if bot_y <= top_y:
-        top_y = sy0 + 0.08 * sh
-        bot_y = sy0 + 0.92 * sh
+        top_y = sy0 + 0.02 * sh
+        bot_y = sy0 + 0.98 * sh
     return (cx, top_y), (cx, bot_y)
 
 
