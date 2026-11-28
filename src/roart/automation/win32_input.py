@@ -33,6 +33,8 @@ KEYEVENTF_UNICODE = 0x0004
 VK_BACK = 0x08
 VK_RETURN = 0x0D
 VK_CONTROL = 0x11
+VK_LCONTROL = 0xA2
+VK_DELETE = 0x2E
 VK_A = 0x41
 VK_V = 0x56
 
@@ -260,8 +262,13 @@ class InputBackend(ABC):
         """Move to (x, y), press left button for hold_ms, and release."""
 
     @abstractmethod
-    def paste_text_and_enter(self, text: str, settle_ms: float = 15.0) -> None:
-        """Select all, clear, paste text (with safe clipboard restore), and press Enter."""
+    def paste_text_and_enter(
+        self,
+        text: str,
+        settle_ms: float = 15.0,
+        use_unicode_typing: bool = False,
+    ) -> None:
+        """Select all, clear, paste (or Unicode-type) text, and press Enter."""
 
     @abstractmethod
     def sleep_ms(self, ms: float) -> None:
@@ -409,18 +416,19 @@ class Win32InputBackend(InputBackend):
         finally:
             self._send_vk(vk, key_up=True)
 
-    def _send_ctrl_combo(self, vk: int, hold_ms: float = 20.0) -> None:
+    def _send_ctrl_combo(self, vk: int, hold_ms: float = 22.0) -> None:
+        # Use VK_LCONTROL (0xA2, scan 0x1D) — Roblox often ignores generic VK_CONTROL (0x11)
         try:
-            self._send_vk(VK_CONTROL, key_up=False)
-            self.sleep_ms(14.0)
+            self._send_vk(VK_LCONTROL, key_up=False)
+            self.sleep_ms(18.0)
             try:
                 self._send_vk(vk, key_up=False)
                 self.sleep_ms(hold_ms)
             finally:
                 self._send_vk(vk, key_up=True)
-            self.sleep_ms(14.0)
+            self.sleep_ms(18.0)
         finally:
-            self._send_vk(VK_CONTROL, key_up=True)
+            self._send_vk(VK_LCONTROL, key_up=True)
 
     def _type_unicode_fallback(self, text: str) -> None:
         for ch in text:
@@ -492,14 +500,32 @@ class Win32InputBackend(InputBackend):
         # Ownership of hmem now belongs to the OS clipboard; do NOT free it.
         return True
 
-    def paste_text_and_enter(self, text: str, settle_ms: float = 15.0) -> None:
-        # 1. Select all and delete existing text
+    def paste_text_and_enter(
+        self,
+        text: str,
+        settle_ms: float = 15.0,
+        use_unicode_typing: bool = False,
+    ) -> None:
+        # 1. Select all and thoroughly clear existing hex text (works even if Ctrl+A is partial)
         self._send_ctrl_combo(VK_A)
-        self.sleep_ms(settle_ms)
-        self._tap_vk(VK_BACK)
-        self.sleep_ms(settle_ms)
+        self.sleep_ms(max(settle_ms, 18.0))
+        for _ in range(8):
+            self._tap_vk(VK_BACK, hold_ms=10.0)
+            self.sleep_ms(6.0)
+        for _ in range(4):
+            self._tap_vk(VK_DELETE, hold_ms=10.0)
+            self.sleep_ms(6.0)
+        self.sleep_ms(max(settle_ms, 18.0))
 
-        # 2. Save original clipboard, write new text, paste, and restore
+        if use_unicode_typing:
+            # KEYEVENTF_UNICODE completely bypasses Korean/Japanese IME ('한/영')!
+            self._type_unicode_fallback(text)
+            self.sleep_ms(max(settle_ms, 35.0))
+            self._tap_vk(VK_RETURN, hold_ms=24.0)
+            self.sleep_ms(max(settle_ms, 45.0))
+            return
+
+        # 2. Save original clipboard, write new text, paste via LControl+V, and restore safely
         saved_text: str | None = None
         clipboard_written = False
         if self._open_clipboard_retry():
@@ -512,15 +538,15 @@ class Win32InputBackend(InputBackend):
 
         try:
             if clipboard_written:
-                self._send_ctrl_combo(VK_V, hold_ms=22.0)
+                self._send_ctrl_combo(VK_V, hold_ms=24.0)
                 # Keep clipboard intact long enough for Roblox to consume Ctrl+V cleanly
-                self.sleep_ms(max(settle_ms, 65.0))
+                self.sleep_ms(max(settle_ms, 70.0))
             else:
                 self._type_unicode_fallback(text)
-                self.sleep_ms(max(settle_ms, 25.0))
+                self.sleep_ms(max(settle_ms, 30.0))
 
-            self._tap_vk(VK_RETURN, hold_ms=22.0)
-            self.sleep_ms(max(settle_ms, 45.0))
+            self._tap_vk(VK_RETURN, hold_ms=24.0)
+            self.sleep_ms(max(settle_ms, 50.0))
         finally:
             if clipboard_written and saved_text is not None:
                 if self._open_clipboard_retry():
@@ -586,9 +612,16 @@ class RecordingMockBackend(InputBackend):
         finally:
             self.left_up()
 
-    def paste_text_and_enter(self, text: str, settle_ms: float = 15.0) -> None:
+    def paste_text_and_enter(
+        self,
+        text: str,
+        settle_ms: float = 15.0,
+        use_unicode_typing: bool = False,
+    ) -> None:
         self.pasted_texts.append(text)
-        self.events.append((self.now_ms, "paste_text_and_enter", (text, float(settle_ms))))
+        self.events.append(
+            (self.now_ms, "paste_text_and_enter", (text, float(settle_ms), bool(use_unicode_typing)))
+        )
         self.sleep_ms(max(0.0, settle_ms))
 
     def sleep_ms(self, ms: float) -> None:

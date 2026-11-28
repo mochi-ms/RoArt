@@ -639,6 +639,59 @@ class DrawingExecutor:
         finally:
             self._release_up(max(after_up_ms, 45.0), confirm_extra_up=True)
 
+    def _read_value_bar_knob_xy(
+        self,
+        profile: WhiteboardProfile,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+    ) -> tuple[int, int] | None:
+        """Locate the exact (x, y) center of Podiums' bright-red Value-bar slider knob on screen."""
+        if self._screen_sampler is None:
+            return None
+        vx0, vy0, vx1, vy1 = profile.value_bar.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
+        bar_w = max(8, vx1 - vx0)
+        bar_h = max(20, vy1 - vy0)
+        pad_x = max(8, int(round(bar_w * 0.8)))
+        pad_y = max(12, int(round(bar_h * 0.12)))
+        bx0 = max(scr_x, vx0 - pad_x)
+        by0 = max(scr_y, vy0 - pad_y)
+        bx1 = min(scr_x + scr_w, vx1 + pad_x + 6)
+        by1 = min(scr_y + scr_h, vy1 + pad_y)
+        if bx1 - bx0 < 4 or by1 - by0 < 8:
+            return None
+        try:
+            crop = self._screen_sampler((bx0, by0, bx1, by1))
+        except Exception:
+            return None
+        if crop is None or crop.ndim < 3 or crop.size < 12:
+            return None
+        rgb = np.asarray(crop[:, :, :3], dtype=np.int16)
+        red = (
+            (rgb[:, :, 0] > 175)
+            & (rgb[:, :, 1] < 75)
+            & (rgb[:, :, 2] < 75)
+            & ((rgb[:, :, 0] - np.maximum(rgb[:, :, 1], rgb[:, :, 2])) > 95)
+        )
+        # Prefer protruding right-edge strip (x >= vx1 - 1) so even pure-red Value bar fills
+        # never confuse the detector — only the bright red circular knob sits there!
+        right_col = max(0, (vx1 - 1) - bx0)
+        red_right = red[:, right_col:]
+        rys, rxs = np.where(red_right)
+        if rys.size >= 3:
+            return (
+                int(round(bx0 + right_col + float(np.median(rxs)))),
+                int(round(by0 + float(np.median(rys)))),
+            )
+        ys, xs = np.where(red)
+        if ys.size < 4:
+            return None
+        return (
+            int(round(bx0 + float(np.median(xs)))),
+            int(round(by0 + float(np.median(ys)))),
+        )
+
     def _apply_hsv_pick(
         self,
         color_rgb: tuple[int, int, int],
@@ -656,7 +709,7 @@ class DrawingExecutor:
         val_steps: int,
         hsv_steps: int,
     ) -> None:
-        """Apply Value-bar vertical drag FIRST, then HSV-square micro-drag SECOND."""
+        """Grab Podiums' red Value-bar knob directly and drag to target V, then micro-drag HSV square."""
         r, g, b = color_rgb
         _, sat, _ = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
         hsv_pt, val_pt = self._rgb_to_hsv_ui_points(
@@ -665,25 +718,44 @@ class DrawingExecutor:
         hx0, hy0, hx1, hy1 = profile.hsv_square.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
         vx0, vy0, vx1, vy1 = profile.value_bar.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
 
-        # 1. Value bar FIRST via vertical drag (Podiums Value bar needs a drag to reliably
-        #    leave #000000 and set brightness cleanly).
+        # 1. Value bar FIRST: detect exact red knob (kx, ky) on screen so we grab the knob itself
+        #    (fixes Podiums Value bar staying stuck at top V=1.0 when jumping to dark hair/shadows!).
         vy_lo = min(vy0, vy1) + 2
         vy_hi = max(vy0, vy1) - 2
         if vy_lo > vy_hi:
             vy_lo, vy_hi = min(vy0, vy1), max(vy0, vy1)
         val_y = max(vy_lo, min(vy_hi, val_pt[1]))
-        drag_dy = val_drag_px if (val_y + val_drag_px <= vy_hi) else -val_drag_px
-        start_vy = max(vy_lo, min(vy_hi, val_y + drag_dy))
-        self._drag_pick_control(
-            val_pt[0],
-            start_vy,
-            val_pt[0],
-            val_y,
-            move_settle_ms=timing.move_settle_ms,
-            down_dwell_ms=val_dwell_ms,
-            after_up_ms=max(32.0, release_ms),
-            steps=val_steps,
-        )
+
+        knob_xy = self._read_value_bar_knob_xy(profile, scr_x, scr_y, scr_w, scr_h)
+        if knob_xy is not None:
+            grab_x = max(vx0 - 2, min(vx1 + 6, knob_xy[0]))
+            start_vy = max(vy_lo - 4, min(vy_hi + 4, knob_xy[1]))
+        elif getattr(self, "_last_val_knob_y", None) is not None:
+            grab_x = val_pt[0]
+            start_vy = max(vy_lo, min(vy_hi, int(self._last_val_knob_y)))
+        else:
+            grab_x = val_pt[0]
+            drag_dy = val_drag_px if (val_y + val_drag_px <= vy_hi) else -val_drag_px
+            start_vy = max(vy_lo, min(vy_hi, val_y + drag_dy))
+
+        # Only drag Value bar if knob isn't already right on target_y (or if no live confirmation yet)
+        if knob_xy is None or abs(start_vy - val_y) >= 3:
+            if abs(start_vy - val_y) < 6:
+                drag_dy = val_drag_px if (val_y + val_drag_px <= vy_hi) else -val_drag_px
+                start_vy = max(vy_lo, min(vy_hi, val_y + drag_dy))
+            dist_v = abs(val_y - start_vy)
+            dyn_val_steps = max(val_steps, min(14, int(math.ceil(dist_v / 6.0))))
+            self._drag_pick_control(
+                grab_x,
+                start_vy,
+                grab_x,
+                val_y,
+                move_settle_ms=timing.move_settle_ms,
+                down_dwell_ms=max(val_dwell_ms, 28.0),
+                after_up_ms=max(42.0, release_ms),
+                steps=dyn_val_steps,
+            )
+            self._last_val_knob_y = val_y
         if self._stop_event.is_set():
             return
 
@@ -733,22 +805,39 @@ class DrawingExecutor:
         down_dwell_ms: float,
         release_ms: float,
         include_hash: bool,
-        focus_wait_ms: float = 55.0,
+        focus_wait_ms: float = 65.0,
+        use_unicode_typing: bool = False,
     ) -> None:
         hx, hy = profile.hex_input.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        # Double-click inside hex_input to reliably focus & highlight the hex text in Roblox
         self._safe_click(
             hx,
             hy,
             move_settle_ms=timing.move_settle_ms,
-            hold_ms=max(22.0, down_dwell_ms),
+            hold_ms=max(20.0, down_dwell_ms),
+            after_up_ms=42.0,
+            confirm_extra_up=False,
+            hover_wiggle=True,
+        )
+        if self._stop_event.is_set():
+            return
+        self._safe_click(
+            hx,
+            hy,
+            move_settle_ms=6.0,
+            hold_ms=max(20.0, down_dwell_ms),
             after_up_ms=max(focus_wait_ms, release_ms),
+            confirm_extra_up=True,
+            hover_wiggle=False,
         )
         if self._stop_event.is_set():
             return
         r, g, b = color_rgb
         hex_str = f"#{r:02X}{g:02X}{b:02X}" if include_hash else f"{r:02X}{g:02X}{b:02X}"
-        self.backend.paste_text_and_enter(hex_str, settle_ms=22.0)
-        self.backend.sleep_ms(max(timing.color_change_ms, release_ms, 85.0))
+        self.backend.paste_text_and_enter(
+            hex_str, settle_ms=22.0, use_unicode_typing=use_unicode_typing
+        )
+        self.backend.sleep_ms(max(timing.color_change_ms, release_ms, 95.0))
 
     def _swatch_matches(
         self,
@@ -810,7 +899,8 @@ class DrawingExecutor:
     ) -> None:
         use_hex = (profile.color_mode == "hex") and (not getattr(self, "_session_force_hsv", False))
         if use_hex:
-            # 1. Try exact Hex copy-paste + Enter first
+            # 1. Try Double-Click + LControl+A + 8x Backspace + LControl+V (or cached Unicode mode)
+            prefer_unicode = bool(getattr(self, "_session_hex_unicode", False))
             self._apply_hex_paste(
                 color_rgb=color_rgb,
                 profile=profile,
@@ -822,13 +912,15 @@ class DrawingExecutor:
                 down_dwell_ms=down_dwell_ms,
                 release_ms=release_ms,
                 include_hash=profile.hex_include_hash,
-                focus_wait_ms=55.0,
+                focus_wait_ms=65.0,
+                use_unicode_typing=prefer_unicode,
             )
 
-            # 2. Closed-loop swatch check: retry Hex once; if board Hex is read-only, auto-lock session to HSV!
+            # 2. Closed-loop swatch check: retry with IME-proof Unicode typing, then auto-lock HSV
             if profile.verify_live_feedback and self._screen_sampler is not None and not self._stop_event.is_set():
                 actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
                 if not self._swatch_matches(actual, color_rgb, tol=36.0):
+                    # Retry with IME-proof KEYEVENTF_UNICODE typing (#RRGGBB + Enter)
                     self._apply_hex_paste(
                         color_rgb=color_rgb,
                         profile=profile,
@@ -841,11 +933,14 @@ class DrawingExecutor:
                         release_ms=release_ms,
                         include_hash=profile.hex_include_hash,
                         focus_wait_ms=80.0,
+                        use_unicode_typing=(not prefer_unicode),
                     )
                     actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
+                    if self._swatch_matches(actual, color_rgb, tol=36.0):
+                        self._session_hex_unicode = not prefer_unicode
 
                 if not self._stop_event.is_set() and not self._swatch_matches(actual, color_rgb, tol=42.0):
-                    # Board's Hex box is read-only (like Roblox Podiums): switch session cleanly to HSV!
+                    # Board's Hex box rejected both LControl+V and Unicode typing -> auto-lock session to HSV!
                     self._session_force_hsv = True
                     self._apply_hsv_pick(
                         color_rgb=color_rgb,
@@ -1221,6 +1316,8 @@ class DrawingExecutor:
 
                 start_wall = time.perf_counter()
                 self._session_force_hsv = False
+                self._session_hex_unicode = False
+                self._last_val_knob_y: int | None = None
                 # Podiums whiteboard opens on Pencil by default; avoid clicking pencil_btn
                 # unless the plan actually switches to/from the Paint Bucket tool!
                 has_bucket = any(
@@ -1385,7 +1482,7 @@ class DrawingExecutor:
                     )
                     needs_color = current_color != stroke.color_rgb
                     if (needs_tool or needs_brush or needs_color) and idx > 0:
-                        self.backend.sleep_ms(40.0)
+                        self._release_up(60.0, confirm_extra_up=True)
 
                     # 1. Tool switch
                     desired_tool: Literal["pencil", "bucket"] = (

@@ -108,6 +108,7 @@ def test_closed_loop_brush_and_color_auto_retry() -> None:
     # First read returns stuck-black swatch & wrong slider fill; second read returns exact match!
     swatch_calls = {"n": 0}
     slider_calls = {"n": 0}
+    knob_calls = {"n": 0}
 
     def fake_sampler(bbox: tuple[int, int, int, int]) -> np.ndarray:
         x0, y0, x1, y1 = bbox
@@ -118,10 +119,16 @@ def test_closed_loop_brush_and_color_auto_retry() -> None:
             if swatch_calls["n"] == 1:
                 return np.full((h, w, 3), (3, 3, 3), dtype=np.uint8)  # stuck black -> triggers retry!
             return np.full((h, w, 3), (225, 55, 65), dtype=np.uint8)  # recovered red!
-        # Vertical brush slider strip
+        if x0 > 900:
+            # Right-side Value bar red-knob crop: put vivid red knob near top (y=12)
+            knob_calls["n"] += 1
+            crop = np.full((h, w, 3), (20, 20, 20), dtype=np.uint8)
+            crop[10:18, max(0, w - 8) : w, :] = (235, 22, 22)
+            return crop
+        # Left-side vertical brush slider strip (pre-check + post-drag + post-retry)
         slider_calls["n"] += 1
         strip = np.full((h, w, 3), (20, 20, 20), dtype=np.uint8)
-        fill_frac = 0.05 if slider_calls["n"] == 1 else 0.50
+        fill_frac = 0.05 if slider_calls["n"] <= 2 else 0.50
         fill_rows = int(round(h * fill_frac))
         if fill_rows > 0:
             strip[h - fill_rows :, :, :] = 248
@@ -139,7 +146,8 @@ def test_closed_loop_brush_and_color_auto_retry() -> None:
     res = executor.execute(plan, profile, timing, countdown_s=0.0)
     assert res.state == "finished"
     assert swatch_calls["n"] == 2  # verified 1 auto-retry on stuck black
-    assert slider_calls["n"] == 2  # verified 1 auto-retry on off-target brush fill
+    assert slider_calls["n"] == 3  # pre-check + post-drag + 1 auto-retry
+    assert knob_calls["n"] == 2  # detected live red Value-bar knob on both attempts
     assert "브러시" in res.current_pass and "#E13741" in res.current_pass
 
 

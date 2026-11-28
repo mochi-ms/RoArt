@@ -102,6 +102,8 @@ class MockRobloxPodiumsWhiteboard:
         brush_frac = self.profile.brush_min_diameter_frac
         hex_focused = False
         slider_dragging = False
+        value_dragging = False
+        hsv_dragging = False
 
         cur_x, cur_y = 0, 0
         is_down = False
@@ -146,6 +148,21 @@ class MockRobloxPodiumsWhiteboard:
                             - self.profile.brush_min_diameter_frac
                         )
                     )
+                elif is_down and value_dragging:
+                    import colorsys
+
+                    hsv_v = max(0.0, min(1.0, 1.0 - (cur_y - vb_y0) / max(1, vb_y1 - vb_y0)))
+                    r, g, b = colorsys.hsv_to_rgb(hsv_h % 1.0, max(0.0, min(1.0, hsv_s)), hsv_v)
+                    color_rgb = (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
+                elif is_down and hsv_dragging:
+                    import colorsys
+
+                    u = max(0.0, min(1.0, (cur_x - hsv_x0) / max(1, hsv_x1 - hsv_x0)))
+                    v = max(0.0, min(1.0, (cur_y - hsv_y0) / max(1, hsv_y1 - hsv_y0)))
+                    hsv_h = (1.0 - u) if self.profile.hsv_hue_reversed else u
+                    hsv_s = 1.0 - v
+                    r, g, b = colorsys.hsv_to_rgb(hsv_h % 1.0, max(0.0, min(1.0, hsv_s)), max(0.0, min(1.0, hsv_v)))
+                    color_rgb = (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
                 elif is_down and drawing_active:
                     hit = self._hit_button_name(cur_x, cur_y)
                     if hit is not None:
@@ -164,12 +181,15 @@ class MockRobloxPodiumsWhiteboard:
                 is_down = True
                 hex_focused = False
                 slider_dragging = False
+                value_dragging = False
+                hsv_dragging = False
                 drawing_active = False
 
                 # Check external UI controls first
                 if self._near_point(cur_x, cur_y, self.profile.hex_input, tol_px=34):
                     hex_focused = True
                 elif hsv_x0 <= cur_x <= hsv_x1 and hsv_y0 <= cur_y <= hsv_y1:
+                    hsv_dragging = True
                     u = (cur_x - hsv_x0) / max(1, hsv_x1 - hsv_x0)
                     v = (cur_y - hsv_y0) / max(1, hsv_y1 - hsv_y0)
                     hsv_h = (1.0 - u) if self.profile.hsv_hue_reversed else u
@@ -179,8 +199,9 @@ class MockRobloxPodiumsWhiteboard:
                     r, g, b = colorsys.hsv_to_rgb(hsv_h % 1.0, max(0.0, min(1.0, hsv_s)), hsv_v)
                     color_rgb = (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
                     report.color_changes += 1
-                elif vb_x0 - 8 <= cur_x <= vb_x1 + 8 and vb_y0 <= cur_y <= vb_y1:
-                    hsv_v = 1.0 - (cur_y - vb_y0) / max(1, vb_y1 - vb_y0)
+                elif vb_x0 - 8 <= cur_x <= vb_x1 + 8 and vb_y0 - 6 <= cur_y <= vb_y1 + 6:
+                    value_dragging = True
+                    hsv_v = max(0.0, min(1.0, 1.0 - (cur_y - vb_y0) / max(1, vb_y1 - vb_y0)))
                     import colorsys
 
                     r, g, b = colorsys.hsv_to_rgb(hsv_h % 1.0, max(0.0, min(1.0, hsv_s)), max(0.0, min(1.0, hsv_v)))
@@ -247,6 +268,8 @@ class MockRobloxPodiumsWhiteboard:
                 is_down = False
                 drawing_active = False
                 slider_dragging = False
+                value_dragging = False
+                hsv_dragging = False
                 last_draw_pt = None
 
             elif etype == "paste_text_and_enter":
