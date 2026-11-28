@@ -450,13 +450,26 @@ class DrawingExecutor:
         timing: TimingProfile,
         hold_ms: float,
         release_ms: float,
+        outside_left_x: int | None = None,
+        outside_top_y: int | None = None,
     ) -> None:
-        """Execute one strictly-vertical centerline drag along the brush slider pill."""
+        """Execute one strictly-vertical centerline drag along the brush slider pill.
+
+        Approaches and exits via the dark non-canvas margin outside the left edge of the
+        whiteboard so the cursor never drags across canvas pixels into or out of the slider.
+        """
+        if outside_left_x is not None:
+            # If coming from the right side of the canvas, route around above the canvas first
+            if self._last_cmd_pos is not None and self._last_cmd_pos[0] > cx + 20 and outside_top_y is not None:
+                self._glide_pen_up(self._last_cmd_pos[0], outside_top_y, steps=2, step_ms=10.0, settle_ms=12.0)
+                self._glide_pen_up(outside_left_x, outside_top_y, steps=3, step_ms=10.0, settle_ms=12.0)
+            self._glide_pen_up(outside_left_x, sy, steps=2, step_ms=10.0, settle_ms=16.0)
+
         self._glide_pen_up(
             cx,
             sy,
-            steps=4,
-            step_ms=12.0,
+            steps=2,
+            step_ms=10.0,
             settle_ms=max(timing.move_settle_ms, 30.0),
             hover_wiggle=True,
             wiggle_axis="y",
@@ -480,11 +493,12 @@ class DrawingExecutor:
             self.backend.sleep_ms(max(timing.end_dwell_ms, 30.0))
         finally:
             # Stay motionless inside slider + double-confirm LeftUp so Roblox ends slider drag
-            self._release_up(max(timing.brush_change_ms, release_ms, 130.0), confirm_extra_up=True)
+            self._release_up(max(timing.brush_change_ms, release_ms, 145.0), confirm_extra_up=True)
 
-        # Exit horizontally rightward at constant Y (never dragging upward toward 60!)
+        # Exit horizontally LEFT off the white canvas (never crossing canvas pixels!)
         if not self._stop_event.is_set():
-            self._glide_pen_up(cx + 36, ty, steps=3, step_ms=10.0, settle_ms=24.0)
+            exit_x = outside_left_x if outside_left_x is not None else max(0, cx - 32)
+            self._glide_pen_up(exit_x, ty, steps=2, step_ms=10.0, settle_ms=26.0)
 
     def _adjust_brush_slider(
         self,
@@ -505,6 +519,9 @@ class DrawingExecutor:
         _, raw_ty = target_pt.to_pixels(scr_w, scr_h, scr_x, scr_y)
         top_x, top_y = profile.slider_top.to_pixels(scr_w, scr_h, scr_x, scr_y)
         bot_x, bot_y = profile.slider_bottom.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        cx0, cy0, _, _ = profile.canvas_rect.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
+        outside_left_x = max(scr_x + 4, cx0 - max(18, int(round(scr_w * 0.012))))
+        outside_top_y = max(scr_y + 42, cy0 - max(24, int(round(scr_h * 0.025))))
 
         # Lock X strictly to slider pill center and keep Y safely inside rounded pill ends
         cx = int(round((top_x + bot_x) * 0.5))
@@ -538,6 +555,8 @@ class DrawingExecutor:
             timing=timing,
             hold_ms=max(down_dwell_ms, 32.0),
             release_ms=release_ms,
+            outside_left_x=outside_left_x,
+            outside_top_y=outside_top_y,
         )
 
         final_y = ty
@@ -574,6 +593,8 @@ class DrawingExecutor:
                     timing=timing,
                     hold_ms=max(down_dwell_ms, 32.0),
                     release_ms=release_ms,
+                    outside_left_x=outside_left_x,
+                    outside_top_y=outside_top_y,
                 )
                 final_y = corr_ty
 
@@ -745,6 +766,36 @@ class DrawingExecutor:
         stuck_black = max(actual_rgb) < 15 and max(target_rgb) > 45
         return (dist <= tol) and not stuck_black
 
+    @staticmethod
+    def _compensated_hsv_target_rgb(
+        target_rgb: tuple[int, int, int],
+        actual_rgb: tuple[int, int, int],
+    ) -> tuple[int, int, int]:
+        """Compute proportional HSV-compensated target RGB to eliminate picker border/offset drift."""
+        th, ts, tv = colorsys.rgb_to_hsv(
+            target_rgb[0] / 255.0, target_rgb[1] / 255.0, target_rgb[2] / 255.0
+        )
+        ah, as_, av = colorsys.rgb_to_hsv(
+            actual_rgb[0] / 255.0, actual_rgb[1] / 255.0, actual_rgb[2] / 255.0
+        )
+        # If stuck black or grayscale mismatch, aim straight for true target
+        if av < 0.06 and tv > 0.18:
+            return target_rgb
+
+        dv = tv - av
+        ds = ts - as_
+        dh = th - ah
+        if dh > 0.5:
+            dh -= 1.0
+        elif dh < -0.5:
+            dh += 1.0
+
+        nh = (th + (0.45 * dh if ts >= 0.08 and as_ >= 0.08 else 0.0)) % 1.0
+        ns = max(0.0, min(1.0, ts + 0.55 * ds))
+        nv = max(0.0, min(1.0, tv + 0.55 * dv))
+        r, g, b = colorsys.hsv_to_rgb(nh, ns, nv)
+        return (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
+
     def _switch_color(
         self,
         color_rgb: tuple[int, int, int],
@@ -757,7 +808,8 @@ class DrawingExecutor:
         down_dwell_ms: float,
         release_ms: float,
     ) -> None:
-        if profile.color_mode == "hex":
+        use_hex = (profile.color_mode == "hex") and (not getattr(self, "_session_force_hsv", False))
+        if use_hex:
             # 1. Try exact Hex copy-paste + Enter first
             self._apply_hex_paste(
                 color_rgb=color_rgb,
@@ -773,11 +825,10 @@ class DrawingExecutor:
                 focus_wait_ms=55.0,
             )
 
-            # 2. Closed-loop swatch check: retry Hex if Roblox dropped paste, then fallback to HSV
+            # 2. Closed-loop swatch check: retry Hex once; if board Hex is read-only, auto-lock session to HSV!
             if profile.verify_live_feedback and self._screen_sampler is not None and not self._stop_event.is_set():
                 actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
                 if not self._swatch_matches(actual, color_rgb, tol=36.0):
-                    # Retry 1: longer focus wait with primary hash format
                     self._apply_hex_paste(
                         color_rgb=color_rgb,
                         profile=profile,
@@ -793,25 +844,9 @@ class DrawingExecutor:
                     )
                     actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
 
-                if not self._stop_event.is_set() and not self._swatch_matches(actual, color_rgb, tol=36.0):
-                    # Retry 2: alternate hash format (without '#' or with '#')
-                    self._apply_hex_paste(
-                        color_rgb=color_rgb,
-                        profile=profile,
-                        timing=timing,
-                        scr_x=scr_x,
-                        scr_y=scr_y,
-                        scr_w=scr_w,
-                        scr_h=scr_h,
-                        down_dwell_ms=max(down_dwell_ms, 26.0),
-                        release_ms=release_ms,
-                        include_hash=(not profile.hex_include_hash),
-                        focus_wait_ms=80.0,
-                    )
-                    actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
-
                 if not self._stop_event.is_set() and not self._swatch_matches(actual, color_rgb, tol=42.0):
-                    # Safety fallback: HSV Value-bar + square drag so color is NEVER skipped
+                    # Board's Hex box is read-only (like Roblox Podiums): switch session cleanly to HSV!
+                    self._session_force_hsv = True
                     self._apply_hsv_pick(
                         color_rgb=color_rgb,
                         profile=profile,
@@ -829,6 +864,7 @@ class DrawingExecutor:
                         hsv_steps=3,
                     )
         else:
+            # Fast, accurate HSV Value-bar + square drag with closed-loop proportional correction
             self._apply_hsv_pick(
                 color_rgb=color_rgb,
                 profile=profile,
@@ -838,7 +874,7 @@ class DrawingExecutor:
                 scr_w=scr_w,
                 scr_h=scr_h,
                 release_ms=release_ms,
-                val_drag_px=8,
+                val_drag_px=10,
                 val_dwell_ms=down_dwell_ms,
                 hsv_drag_px=4,
                 hsv_dwell_ms=down_dwell_ms,
@@ -851,12 +887,16 @@ class DrawingExecutor:
                     if self._stop_event.is_set():
                         break
                     actual_rgb = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
-                    if self._swatch_matches(actual_rgb, color_rgb, tol=48.0) or attempt == 2:
+                    if self._swatch_matches(actual_rgb, color_rgb, tol=28.0) or attempt == 2:
                         break
 
-                    # Auto-retry with wider Value-bar drag (14px, 30ms dwell) + HSV micro-drag (6px, 28ms dwell)
+                    aim_rgb = (
+                        self._compensated_hsv_target_rgb(color_rgb, actual_rgb)
+                        if actual_rgb is not None
+                        else color_rgb
+                    )
                     self._apply_hsv_pick(
-                        color_rgb=color_rgb,
+                        color_rgb=aim_rgb,
                         profile=profile,
                         timing=timing,
                         scr_x=scr_x,
@@ -1180,7 +1220,13 @@ class DrawingExecutor:
                         rem_ms -= step
 
                 start_wall = time.perf_counter()
-                current_tool: Literal["pencil", "bucket"] | None = None
+                self._session_force_hsv = False
+                # Podiums whiteboard opens on Pencil by default; avoid clicking pencil_btn
+                # unless the plan actually switches to/from the Paint Bucket tool!
+                has_bucket = any(
+                    s.is_bucket_fill and min(s.color_rgb) < 250 for s in plan.strokes
+                )
+                current_tool: Literal["pencil", "bucket"] | None = None if has_bucket else "pencil"
                 current_brush: float | None = None
                 current_color: tuple[int, int, int] | None = None
                 last_slider_xy: tuple[int, int] | None = None

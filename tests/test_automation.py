@@ -225,7 +225,7 @@ def test_podiums_auto_detect_on_real_screenshot() -> None:
     assert abs(prof.canvas_rect.x1 - 0.5381) < 0.015
     assert abs(prof.canvas_rect.y1 - 0.7700) < 0.015
     assert prof.hsv_hue_reversed is True
-    assert prof.color_mode == "hex"
+    assert prof.color_mode == "hsv"
     assert prof.brush_min_value == 3
     assert prof.brush_max_value == 60
     assert prof.verify_live_feedback is True

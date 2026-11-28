@@ -322,7 +322,7 @@ class CalibratorOverlay(QWidget):
                 max(0.0, min(0.995, hsv_ref.x1 + 0.03 * hsv_ref.width)),
                 min(0.99, hsv_ref.y1 + 0.24 * hsv_ref.height),
             )
-            prof.color_mode = "hex"
+            prof.color_mode = "hsv"
 
             if "(보정됨)" not in prof.name and "Custom" not in prof.name and "사용자" not in prof.name:
                 prof.name = f"{prof.name} (보정됨)"

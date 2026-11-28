@@ -113,7 +113,7 @@ class WhiteboardProfile:
         default_factory=lambda: NormalizedPoint(0.5680, 0.7431)
     )
     layer_add_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.6508, 0.3925))
-    color_mode: Literal["hex", "hsv"] = "hex"
+    color_mode: Literal["hex", "hsv"] = "hsv"
     hex_include_hash: bool = True
     use_bucket_bg: bool = False
     use_safe_zones: bool = True
@@ -194,7 +194,7 @@ class WhiteboardProfile:
                 else NormalizedPoint(0.5680, 0.7431)
             ),
             layer_add_btn=NormalizedPoint.from_dict(data["layer_add_btn"]),
-            color_mode=data.get("color_mode", "hex"),
+            color_mode=data.get("color_mode", "hsv"),
             hex_include_hash=bool(data.get("hex_include_hash", True)),
             use_bucket_bg=bool(data.get("use_bucket_bg", False)),
             use_safe_zones=bool(data.get("use_safe_zones", True)),
