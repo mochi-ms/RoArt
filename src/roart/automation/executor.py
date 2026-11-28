@@ -140,12 +140,15 @@ class DrawingExecutor:
         step_ms: float = 12.0,
         settle_ms: float = 32.0,
         hover_wiggle: bool = False,
+        wiggle_axis: Literal["x", "y"] = "x",
+        wiggle_px: int = 2,
         clamp_bounds: tuple[int, int, int, int] | None = None,
     ) -> None:
-        """Move cursor smoothly with MouseButton1 UP so Roblox refreshes MouseMoved/lastPos cleanly.
+        """Move cursor smoothly with MouseButton1 UP so Roblox refreshes MouseEnter/MouseMoved cleanly.
 
-        Eliminates diagonal streaks that occur when teleporting in 1 jump from UI buttons
-        (Brush Slider / Tool Dock / Hex / HSV) straight onto the canvas.
+        Eliminates BOTH:
+        1) Dropped Roblox UI clicks caused by teleporting onto a button without hover registration, and
+        2) Diagonal streaks caused by stale lastPos when moving between UI controls and the canvas.
         """
         if self._button_down:
             self._release_up(34.0, confirm_extra_up=True)
@@ -169,17 +172,21 @@ class DrawingExecutor:
             self.backend.sleep_ms(settle_ms)
 
         if hover_wiggle and not self._stop_event.is_set():
-            # Two distinct pen-UP WM_MOUSEMOVE events inside the canvas overwrite stale lastPos
-            wx = tx + 2
-            if clamp_bounds is not None:
-                bx0, by0, bx1, by1 = clamp_bounds
-                if wx > bx1:
-                    wx = max(bx0, tx - 2)
-            self._move_tracked(wx, ty)
-            self.backend.sleep_ms(18.0)
+            # Two distinct pen-UP WM_MOUSEMOVE events trigger Roblox GuiObject.MouseEnter & refresh lastPos
+            wx, wy = tx, ty
+            if wiggle_axis == "y":
+                wy = ty + wiggle_px
+                if clamp_bounds is not None and wy > clamp_bounds[3]:
+                    wy = max(clamp_bounds[1], ty - wiggle_px)
+            else:
+                wx = tx + wiggle_px
+                if clamp_bounds is not None and wx > clamp_bounds[2]:
+                    wx = max(clamp_bounds[0], tx - wiggle_px)
+            self._move_tracked(wx, wy)
+            self.backend.sleep_ms(16.0)
             if not self._stop_event.is_set():
                 self._move_tracked(tx, ty)
-                self.backend.sleep_ms(26.0)
+                self.backend.sleep_ms(24.0)
 
     def _safe_click(
         self,
@@ -189,8 +196,18 @@ class DrawingExecutor:
         hold_ms: float,
         after_up_ms: float,
         confirm_extra_up: bool = True,
+        hover_wiggle: bool = True,
     ) -> None:
-        self._glide_pen_up(x, y, steps=3, step_ms=10.0, settle_ms=max(move_settle_ms, 18.0))
+        self._glide_pen_up(
+            x,
+            y,
+            steps=3,
+            step_ms=10.0,
+            settle_ms=max(move_settle_ms, 28.0),
+            hover_wiggle=hover_wiggle,
+            wiggle_axis="x",
+            wiggle_px=1,
+        )
         if self._stop_event.is_set():
             return
         self._press_down()
@@ -435,7 +452,16 @@ class DrawingExecutor:
         release_ms: float,
     ) -> None:
         """Execute one strictly-vertical centerline drag along the brush slider pill."""
-        self._glide_pen_up(cx, sy, steps=4, step_ms=12.0, settle_ms=max(timing.move_settle_ms, 28.0))
+        self._glide_pen_up(
+            cx,
+            sy,
+            steps=4,
+            step_ms=12.0,
+            settle_ms=max(timing.move_settle_ms, 30.0),
+            hover_wiggle=True,
+            wiggle_axis="y",
+            wiggle_px=1,
+        )
         if self._stop_event.is_set():
             return
 
@@ -565,7 +591,16 @@ class DrawingExecutor:
         steps: int = 3,
     ) -> None:
         """Click-and-micro-drag helper so Roblox sliders/HSV pickers fire InputBegan + InputChanged."""
-        self._glide_pen_up(start_x, start_y, steps=3, step_ms=10.0, settle_ms=max(move_settle_ms, 18.0))
+        self._glide_pen_up(
+            start_x,
+            start_y,
+            steps=3,
+            step_ms=10.0,
+            settle_ms=max(move_settle_ms, 28.0),
+            hover_wiggle=True,
+            wiggle_axis="y",
+            wiggle_px=1,
+        )
         if self._stop_event.is_set():
             return
         self._press_down()
