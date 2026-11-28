@@ -209,6 +209,14 @@ def test_closed_loop_hex_paste_retry_and_hsv_fallback() -> None:
     assert swatch_calls["n"] == 4  # 3 failed polls on attempt 1 + 1 passing poll on retry
     assert backend.pasted_texts == ["#DD940E", "DD940E"]
 
+    # Verify Attempt 1 performed a TRUE tight double-click (two left_down events with 0 move_to between them!)
+    first_paste_idx = next(i for i, (_, et, _) in enumerate(backend.events) if et == "paste_text_and_enter")
+    pre_paste_downs = [i for i in range(first_paste_idx) if backend.events[i][1] == "left_down"]
+    assert len(pre_paste_downs) >= 2
+    d1, d2 = pre_paste_downs[-2], pre_paste_downs[-1]
+    between = [ev[1] for ev in backend.events[d1 + 1 : d2]]
+    assert "move_to" not in between, f"Expected tight double-click with 0 move_to between clicks, got {between}"
+
     # Also verify pen-UP hover glide happens BEFORE left_down when returning from Hex box to canvas!
     paste_idx = max(i for i, (_, et, _) in enumerate(backend.events) if et == "paste_text_and_enter")
     first_canvas_down = next(

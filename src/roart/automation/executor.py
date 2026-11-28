@@ -797,6 +797,78 @@ class DrawingExecutor:
             steps=hsv_steps,
         )
 
+    def _double_click_box(
+        self,
+        x: int,
+        y: int,
+        move_settle_ms: float,
+        hold_ms: float,
+        after_up_ms: float,
+    ) -> None:
+        """True tight double-click at exact (x, y) with zero mouse movement between click 1 and 2."""
+        self._glide_pen_up(
+            x,
+            y,
+            steps=3,
+            step_ms=10.0,
+            settle_ms=max(move_settle_ms, 28.0),
+            hover_wiggle=True,
+            wiggle_axis="x",
+            wiggle_px=1,
+        )
+        if self._stop_event.is_set():
+            return
+        h = max(20.0, hold_ms)
+        self._press_down()
+        try:
+            self.backend.sleep_ms(h)
+        finally:
+            self._release_up(45.0, confirm_extra_up=False)
+        if self._stop_event.is_set():
+            return
+        self._press_down()
+        try:
+            self.backend.sleep_ms(h)
+        finally:
+            self._release_up(max(after_up_ms, 85.0), confirm_extra_up=True)
+
+    def _drag_select_box(
+        self,
+        x: int,
+        y: int,
+        half_span_px: int,
+        move_settle_ms: float,
+        hold_ms: float,
+        after_up_ms: float,
+    ) -> None:
+        """Physically drag-select right-to-left across a TextBox so all characters are highlighted."""
+        rx = x + max(8, half_span_px)
+        lx = x - max(8, half_span_px)
+        self._glide_pen_up(
+            rx,
+            y,
+            steps=3,
+            step_ms=10.0,
+            settle_ms=max(move_settle_ms, 28.0),
+            hover_wiggle=True,
+            wiggle_axis="x",
+            wiggle_px=1,
+        )
+        if self._stop_event.is_set():
+            return
+        self._press_down()
+        try:
+            self.backend.sleep_ms(max(24.0, hold_ms))
+            for s in range(1, 5):
+                if self._stop_event.is_set():
+                    break
+                nx = int(round(rx + (lx - rx) * (s / 4.0)))
+                self._move_tracked(nx, y)
+                self.backend.sleep_ms(8.0)
+            self.backend.sleep_ms(20.0)
+        finally:
+            self._release_up(max(after_up_ms, 85.0), confirm_extra_up=True)
+
     def _apply_hex_paste(
         self,
         color_rgb: tuple[int, int, int],
@@ -809,36 +881,41 @@ class DrawingExecutor:
         down_dwell_ms: float,
         release_ms: float,
         include_hash: bool,
-        focus_wait_ms: float = 75.0,
+        focus_wait_ms: float = 85.0,
         use_unicode_typing: bool = False,
-        double_click: bool = False,
+        select_mode: Literal["double_click", "drag_select", "single_click"] = "double_click",
     ) -> None:
         hx, hy = profile.hex_input.to_pixels(scr_w, scr_h, scr_x, scr_y)
-        # Single-click focuses Roblox TextBox cleanly (some boards clear/blur on double-click);
-        # optional double_click is used on retry if single-click did not highlight/focus.
-        self._safe_click(
-            hx,
-            hy,
-            move_settle_ms=timing.move_settle_ms,
-            hold_ms=max(22.0, down_dwell_ms),
-            after_up_ms=42.0 if double_click else max(focus_wait_ms, release_ms),
-            confirm_extra_up=not double_click,
-            hover_wiggle=True,
-        )
-        if self._stop_event.is_set():
-            return
-        if double_click:
+        if select_mode == "double_click":
+            self._double_click_box(
+                hx,
+                hy,
+                move_settle_ms=timing.move_settle_ms,
+                hold_ms=max(20.0, down_dwell_ms),
+                after_up_ms=max(focus_wait_ms, release_ms),
+            )
+        elif select_mode == "drag_select":
+            half_span = max(12, int(round(scr_w * 0.011)))
+            self._drag_select_box(
+                hx,
+                hy,
+                half_span_px=half_span,
+                move_settle_ms=timing.move_settle_ms,
+                hold_ms=max(22.0, down_dwell_ms),
+                after_up_ms=max(focus_wait_ms, release_ms),
+            )
+        else:
             self._safe_click(
                 hx,
                 hy,
-                move_settle_ms=6.0,
+                move_settle_ms=timing.move_settle_ms,
                 hold_ms=max(22.0, down_dwell_ms),
                 after_up_ms=max(focus_wait_ms, release_ms),
                 confirm_extra_up=True,
-                hover_wiggle=False,
+                hover_wiggle=True,
             )
-            if self._stop_event.is_set():
-                return
+        if self._stop_event.is_set():
+            return
         r, g, b = color_rgb
         hex_str = f"#{r:02X}{g:02X}{b:02X}" if include_hash else f"{r:02X}{g:02X}{b:02X}"
         self.backend.paste_text_and_enter(
@@ -1000,13 +1077,13 @@ class DrawingExecutor:
     ) -> None:
         use_hex = (profile.color_mode == "hex") and (not getattr(self, "_session_force_hsv", False))
         if use_hex:
-            # 1. Single-click + LControl+A + clear + LControl+V + Enter (with cached #/unicode preference)
+            # 1. ALWAYS start with TRUE tight double-click + Ctrl+A + Backspace/Del + Ctrl+V + Enter
             prefer_hash = (
                 not bool(getattr(self, "_session_hex_no_hash", False))
                 if profile.hex_include_hash
                 else bool(getattr(self, "_session_hex_force_hash", False))
             )
-            prefer_unicode = bool(getattr(self, "_session_hex_unicode", False))
+            prefer_drag = bool(getattr(self, "_session_hex_drag_select", False))
             self._apply_hex_paste(
                 color_rgb=color_rgb,
                 profile=profile,
@@ -1018,12 +1095,15 @@ class DrawingExecutor:
                 down_dwell_ms=down_dwell_ms,
                 release_ms=release_ms,
                 include_hash=prefer_hash,
-                focus_wait_ms=75.0,
-                use_unicode_typing=prefer_unicode,
-                double_click=False,
+                focus_wait_ms=85.0,
+                use_unicode_typing=False,
+                select_mode="drag_select" if prefer_drag else "double_click",
             )
 
-            # 2. Strict multi-frame swatch verification: retry double-click + alt format, else full HSV
+            # 2. Strict multi-frame swatch verification:
+            #    Retry 1: double-click with toggled '#' format (#RRGGBB <-> RRGGBB)
+            #    Retry 2: right-to-left drag-select across #xxxxxx + paste
+            #    Fallback: per-color HSV (only locks session to HSV after 3 consecutive failed colors!)
             if profile.verify_live_feedback and self._screen_sampler is not None and not self._stop_event.is_set():
                 actual = self._poll_color_swatch_rgb(
                     profile,
@@ -1036,8 +1116,9 @@ class DrawingExecutor:
                     max_polls=3,
                     poll_interval_ms=30.0,
                 )
-                if actual is None or not self._swatch_matches(actual, color_rgb, tol=30.0):
-                    # Retry with double-click + toggled '#' format (some Roblox boards reject leading '#')
+                matched = actual is not None and self._swatch_matches(actual, color_rgb, tol=30.0)
+
+                if not matched and not self._stop_event.is_set():
                     alt_hash = not prefer_hash
                     self._apply_hex_paste(
                         color_rgb=color_rgb,
@@ -1047,12 +1128,12 @@ class DrawingExecutor:
                         scr_y=scr_y,
                         scr_w=scr_w,
                         scr_h=scr_h,
-                        down_dwell_ms=max(down_dwell_ms, 26.0),
+                        down_dwell_ms=max(down_dwell_ms, 24.0),
                         release_ms=release_ms,
                         include_hash=alt_hash,
-                        focus_wait_ms=85.0,
+                        focus_wait_ms=90.0,
                         use_unicode_typing=False,
-                        double_click=True,
+                        select_mode="double_click",
                     )
                     actual = self._poll_color_swatch_rgb(
                         profile,
@@ -1065,17 +1146,52 @@ class DrawingExecutor:
                         max_polls=2,
                         poll_interval_ms=30.0,
                     )
-                    if actual is not None and self._swatch_matches(actual, color_rgb, tol=32.0):
+                    matched = actual is not None and self._swatch_matches(actual, color_rgb, tol=32.0)
+                    if matched:
                         if not alt_hash:
                             self._session_hex_no_hash = True
                         else:
                             self._session_hex_force_hash = True
 
-                if not self._stop_event.is_set() and (
-                    actual is None or not self._swatch_matches(actual, color_rgb, tol=36.0)
-                ):
-                    # Board's Hex box rejected edits -> lock session to full closed-loop HSV!
-                    self._session_force_hsv = True
+                if not matched and not self._stop_event.is_set():
+                    # Retry 2: physically drag-select right-to-left across the entire hex text
+                    self._apply_hex_paste(
+                        color_rgb=color_rgb,
+                        profile=profile,
+                        timing=timing,
+                        scr_x=scr_x,
+                        scr_y=scr_y,
+                        scr_w=scr_w,
+                        scr_h=scr_h,
+                        down_dwell_ms=max(down_dwell_ms, 24.0),
+                        release_ms=release_ms,
+                        include_hash=prefer_hash,
+                        focus_wait_ms=95.0,
+                        use_unicode_typing=False,
+                        select_mode="drag_select",
+                    )
+                    actual = self._poll_color_swatch_rgb(
+                        profile,
+                        scr_x,
+                        scr_y,
+                        scr_w,
+                        scr_h,
+                        target_rgb=color_rgb,
+                        tol=34.0,
+                        max_polls=2,
+                        poll_interval_ms=30.0,
+                    )
+                    matched = actual is not None and self._swatch_matches(actual, color_rgb, tol=34.0)
+                    if matched:
+                        self._session_hex_drag_select = True
+
+                if matched:
+                    self._hex_fail_streak = 0
+                elif not self._stop_event.is_set():
+                    # Rescue THIS color via closed-loop HSV without abandoning Hex on a 1-time miss
+                    self._hex_fail_streak = int(getattr(self, "_hex_fail_streak", 0)) + 1
+                    if self._hex_fail_streak >= 3:
+                        self._session_force_hsv = True
                     self._switch_color_hsv_closed_loop(
                         color_rgb=color_rgb,
                         profile=profile,
@@ -1422,6 +1538,8 @@ class DrawingExecutor:
                 self._session_hex_unicode = False
                 self._session_hex_no_hash = False
                 self._session_hex_force_hash = False
+                self._session_hex_drag_select = False
+                self._hex_fail_streak = 0
                 self._last_val_knob_y: int | None = None
                 # Podiums whiteboard opens on Pencil by default; avoid clicking pencil_btn
                 # unless the plan actually switches to/from the Paint Bucket tool!

@@ -105,7 +105,8 @@ class ProfileStore:
                 prof = WhiteboardProfile.from_dict(pdata)
                 if schema_v < 6:
                     if "Podiums" in name:
-                        prof.color_mode = "hsv"
+                        if schema_v < 5:
+                            prof.color_mode = "hsv"
                         prof.use_bucket_bg = False
                         prof.verify_live_feedback = True
                         # Expand old inset-shrunk brush slider endpoints (which capped min brush at ~8!)

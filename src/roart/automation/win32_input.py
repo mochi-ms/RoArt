@@ -27,6 +27,7 @@ MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
 
+KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
 
@@ -403,6 +404,9 @@ class Win32InputBackend(InputBackend):
             except Exception:
                 scan = 0
         flags = KEYEVENTF_KEYUP if key_up else 0
+        if vk == VK_DELETE:
+            # Scan 0x53 without EXTENDEDKEY is Numpad '.' on Windows!
+            flags |= KEYEVENTF_EXTENDEDKEY
         inp = _INPUT(
             type=INPUT_KEYBOARD,
             ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0),
@@ -416,17 +420,17 @@ class Win32InputBackend(InputBackend):
         finally:
             self._send_vk(vk, key_up=True)
 
-    def _send_ctrl_combo(self, vk: int, hold_ms: float = 22.0) -> None:
+    def _send_ctrl_combo(self, vk: int, hold_ms: float = 28.0) -> None:
         # Use VK_LCONTROL (0xA2, scan 0x1D) — Roblox often ignores generic VK_CONTROL (0x11)
         try:
             self._send_vk(VK_LCONTROL, key_up=False)
-            self.sleep_ms(18.0)
+            self.sleep_ms(24.0)
             try:
                 self._send_vk(vk, key_up=False)
                 self.sleep_ms(hold_ms)
             finally:
                 self._send_vk(vk, key_up=True)
-            self.sleep_ms(18.0)
+            self.sleep_ms(24.0)
         finally:
             self._send_vk(VK_LCONTROL, key_up=True)
 
@@ -506,29 +510,10 @@ class Win32InputBackend(InputBackend):
         settle_ms: float = 15.0,
         use_unicode_typing: bool = False,
     ) -> None:
-        # 1. Select all and thoroughly clear existing hex text (works even if Ctrl+A is partial)
-        self._send_ctrl_combo(VK_A)
-        self.sleep_ms(max(settle_ms, 18.0))
-        for _ in range(8):
-            self._tap_vk(VK_BACK, hold_ms=10.0)
-            self.sleep_ms(6.0)
-        for _ in range(4):
-            self._tap_vk(VK_DELETE, hold_ms=10.0)
-            self.sleep_ms(6.0)
-        self.sleep_ms(max(settle_ms, 18.0))
-
-        if use_unicode_typing:
-            # KEYEVENTF_UNICODE completely bypasses Korean/Japanese IME ('한/영')!
-            self._type_unicode_fallback(text)
-            self.sleep_ms(max(settle_ms, 35.0))
-            self._tap_vk(VK_RETURN, hold_ms=24.0)
-            self.sleep_ms(max(settle_ms, 45.0))
-            return
-
-        # 2. Save original clipboard, write new text, paste via LControl+V, and restore safely
+        # 1. Pre-stage clipboard BEFORE clearing so Ctrl+V has zero race condition
         saved_text: str | None = None
         clipboard_written = False
-        if self._open_clipboard_retry():
+        if not use_unicode_typing and self._open_clipboard_retry():
             try:
                 saved_text = self._read_clipboard_text_unlocked()
                 clipboard_written = self._write_clipboard_text_unlocked(text)
@@ -537,16 +522,28 @@ class Win32InputBackend(InputBackend):
                     _USER32.CloseClipboard()
 
         try:
-            if clipboard_written:
-                self._send_ctrl_combo(VK_V, hold_ms=26.0)
-                # Keep clipboard intact long enough for 60fps Roblox to consume Ctrl+V cleanly
-                self.sleep_ms(max(settle_ms, 90.0))
-            else:
+            # 2. Select all & completely wipe existing text (Ctrl+A + Backspace x8 + Extended Delete x4)
+            self._send_ctrl_combo(VK_A, hold_ms=26.0)
+            self.sleep_ms(max(settle_ms, 28.0))
+            for _ in range(8):
+                self._tap_vk(VK_BACK, hold_ms=12.0)
+                self.sleep_ms(8.0)
+            for _ in range(4):
+                self._tap_vk(VK_DELETE, hold_ms=12.0)
+                self.sleep_ms(8.0)
+            self.sleep_ms(max(settle_ms, 24.0))
+
+            # 3. Paste via LControl+V (bypasses Korean IME '한') or Unicode fallback, then Enter
+            if use_unicode_typing or not clipboard_written:
                 self._type_unicode_fallback(text)
                 self.sleep_ms(max(settle_ms, 35.0))
+            else:
+                self._send_ctrl_combo(VK_V, hold_ms=32.0)
+                # Keep clipboard intact long enough for 60fps Roblox to read Ctrl+V cleanly
+                self.sleep_ms(max(settle_ms, 95.0))
 
-            self._tap_vk(VK_RETURN, hold_ms=26.0)
-            self.sleep_ms(max(settle_ms, 55.0))
+            self._tap_vk(VK_RETURN, hold_ms=30.0)
+            self.sleep_ms(max(settle_ms, 65.0))
         finally:
             if clipboard_written and saved_text is not None:
                 if self._open_clipboard_retry():
