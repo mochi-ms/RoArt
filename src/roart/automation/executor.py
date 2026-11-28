@@ -120,13 +120,66 @@ class DrawingExecutor:
         self.backend.left_down()
         self._button_down = True
 
-    def _release_up(self, wait_ms: float) -> None:
+    def _release_up(self, wait_ms: float, confirm_extra_up: bool = False) -> None:
         try:
             self.backend.left_up()
+            if confirm_extra_up and isinstance(self.backend, Win32InputBackend):
+                # Extra confirmation pulse so busy Roblox servers never miss InputEnded on buttons/sliders
+                self.backend.sleep_ms(14.0)
+                self.backend.left_up()
         finally:
             self._button_down = False
         if wait_ms > 0.0:
             self.backend.sleep_ms(wait_ms)
+
+    def _glide_pen_up(
+        self,
+        tx: int,
+        ty: int,
+        steps: int = 4,
+        step_ms: float = 12.0,
+        settle_ms: float = 32.0,
+        hover_wiggle: bool = False,
+        clamp_bounds: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        """Move cursor smoothly with MouseButton1 UP so Roblox refreshes MouseMoved/lastPos cleanly.
+
+        Eliminates diagonal streaks that occur when teleporting in 1 jump from UI buttons
+        (Brush Slider / Tool Dock / Hex / HSV) straight onto the canvas.
+        """
+        if self._button_down:
+            self._release_up(34.0, confirm_extra_up=True)
+
+        sx, sy = self._last_cmd_pos if self._last_cmd_pos is not None else (tx, ty)
+        dist = math.hypot(tx - sx, ty - sy)
+        if dist >= 35.0 and steps > 1:
+            n_steps = max(2, min(8, int(steps)))
+            for s in range(1, n_steps + 1):
+                if self._stop_event.is_set():
+                    return
+                frac = s / float(n_steps)
+                nx = int(round(sx + (tx - sx) * frac))
+                ny = int(round(sy + (ty - sy) * frac))
+                self._move_tracked(nx, ny)
+                self.backend.sleep_ms(step_ms)
+        else:
+            self._move_tracked(tx, ty)
+
+        if settle_ms > 0.0 and not self._stop_event.is_set():
+            self.backend.sleep_ms(settle_ms)
+
+        if hover_wiggle and not self._stop_event.is_set():
+            # Two distinct pen-UP WM_MOUSEMOVE events inside the canvas overwrite stale lastPos
+            wx = tx + 2
+            if clamp_bounds is not None:
+                bx0, by0, bx1, by1 = clamp_bounds
+                if wx > bx1:
+                    wx = max(bx0, tx - 2)
+            self._move_tracked(wx, ty)
+            self.backend.sleep_ms(18.0)
+            if not self._stop_event.is_set():
+                self._move_tracked(tx, ty)
+                self.backend.sleep_ms(26.0)
 
     def _safe_click(
         self,
@@ -135,16 +188,17 @@ class DrawingExecutor:
         move_settle_ms: float,
         hold_ms: float,
         after_up_ms: float,
+        confirm_extra_up: bool = True,
     ) -> None:
-        self._move_tracked(x, y)
-        if move_settle_ms > 0.0:
-            self.backend.sleep_ms(move_settle_ms)
+        self._glide_pen_up(x, y, steps=3, step_ms=10.0, settle_ms=max(move_settle_ms, 18.0))
+        if self._stop_event.is_set():
+            return
         self._press_down()
         try:
             if hold_ms > 0.0:
                 self.backend.sleep_ms(hold_ms)
         finally:
-            self._release_up(after_up_ms)
+            self._release_up(after_up_ms, confirm_extra_up=confirm_extra_up)
 
     # ------------------------------------------------------------------
     # SafeZone hardware guardrails
@@ -381,26 +435,30 @@ class DrawingExecutor:
         release_ms: float,
     ) -> None:
         """Execute one strictly-vertical centerline drag along the brush slider pill."""
-        self._move_tracked(cx, sy)
-        self.backend.sleep_ms(max(timing.move_settle_ms, 14.0))
+        self._glide_pen_up(cx, sy, steps=4, step_ms=12.0, settle_ms=max(timing.move_settle_ms, 28.0))
         if self._stop_event.is_set():
             return
 
         self._press_down()
         try:
-            self.backend.sleep_ms(hold_ms)
+            self.backend.sleep_ms(max(hold_ms, 32.0))
             dist = abs(ty - sy)
-            steps = max(4, int(math.ceil(dist / 4.0)))
+            steps = max(5, int(math.ceil(dist / 3.0)))
             for s in range(1, steps + 1):
                 if self._stop_event.is_set():
                     break
                 t = s / float(steps)
                 ny = int(round(sy + (ty - sy) * t))
                 self._move_tracked(cx, ny)
-                self.backend.sleep_ms(max(timing.drag_step_ms, 4.0))
-            self.backend.sleep_ms(max(timing.end_dwell_ms, 22.0))
+                self.backend.sleep_ms(max(timing.drag_step_ms, 5.0))
+            self.backend.sleep_ms(max(timing.end_dwell_ms, 30.0))
         finally:
-            self._release_up(max(timing.brush_change_ms, release_ms, 100.0))
+            # Stay motionless inside slider + double-confirm LeftUp so Roblox ends slider drag
+            self._release_up(max(timing.brush_change_ms, release_ms, 130.0), confirm_extra_up=True)
+
+        # Exit horizontally rightward at constant Y (never dragging upward toward 60!)
+        if not self._stop_event.is_set():
+            self._glide_pen_up(cx + 36, ty, steps=3, step_ms=10.0, settle_ms=24.0)
 
     def _adjust_brush_slider(
         self,
@@ -415,7 +473,7 @@ class DrawingExecutor:
         down_dwell_ms: float,
         release_ms: float,
     ) -> tuple[int, int]:
-        """Strictly vertical drag inside brush slider with closed-loop visual auto-correction."""
+        """Strictly vertical drag inside brush slider with pre-check and closed-loop auto-correction."""
         target_t = profile.slider_fraction_for_diameter(diameter_frac)
         target_pt = profile.slider_point_for_diameter(diameter_frac)
         _, raw_ty = target_pt.to_pixels(scr_w, scr_h, scr_x, scr_y)
@@ -430,6 +488,13 @@ class DrawingExecutor:
             y_lo, y_hi = min(top_y, bot_y), max(top_y, bot_y)
 
         ty = max(y_lo, min(y_hi, raw_ty))
+
+        # Pre-check live slider fill: skip touching the slider if already on target!
+        if profile.verify_live_feedback and self._screen_sampler is not None:
+            pre_t = self._read_slider_fill_ratio(profile, scr_x, scr_y, scr_w, scr_h)
+            if pre_t is not None and abs(pre_t - target_t) <= 0.06:
+                return (cx, ty)
+
         if last_slider_xy is not None:
             sy = max(y_lo, min(y_hi, last_slider_xy[1]))
         else:
@@ -445,7 +510,7 @@ class DrawingExecutor:
             sy=sy,
             ty=ty,
             timing=timing,
-            hold_ms=max(down_dwell_ms, 26.0),
+            hold_ms=max(down_dwell_ms, 32.0),
             release_ms=release_ms,
         )
 
@@ -500,13 +565,12 @@ class DrawingExecutor:
         steps: int = 3,
     ) -> None:
         """Click-and-micro-drag helper so Roblox sliders/HSV pickers fire InputBegan + InputChanged."""
-        self._move_tracked(start_x, start_y)
-        self.backend.sleep_ms(max(move_settle_ms, 10.0))
+        self._glide_pen_up(start_x, start_y, steps=3, step_ms=10.0, settle_ms=max(move_settle_ms, 18.0))
         if self._stop_event.is_set():
             return
         self._press_down()
         try:
-            self.backend.sleep_ms(max(down_dwell_ms, 22.0))
+            self.backend.sleep_ms(max(down_dwell_ms, 26.0))
             for s in range(1, max(1, steps) + 1):
                 if self._stop_event.is_set():
                     break
@@ -514,10 +578,10 @@ class DrawingExecutor:
                 nx = int(round(start_x + (end_x - start_x) * t))
                 ny = int(round(start_y + (end_y - start_y) * t))
                 self._move_tracked(nx, ny)
-                self.backend.sleep_ms(4.0)
-            self.backend.sleep_ms(16.0)
+                self.backend.sleep_ms(5.0)
+            self.backend.sleep_ms(20.0)
         finally:
-            self._release_up(after_up_ms)
+            self._release_up(max(after_up_ms, 45.0), confirm_extra_up=True)
 
     def _apply_hsv_pick(
         self,
@@ -601,6 +665,51 @@ class DrawingExecutor:
             steps=hsv_steps,
         )
 
+    def _apply_hex_paste(
+        self,
+        color_rgb: tuple[int, int, int],
+        profile: WhiteboardProfile,
+        timing: TimingProfile,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+        down_dwell_ms: float,
+        release_ms: float,
+        include_hash: bool,
+        focus_wait_ms: float = 55.0,
+    ) -> None:
+        hx, hy = profile.hex_input.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        self._safe_click(
+            hx,
+            hy,
+            move_settle_ms=timing.move_settle_ms,
+            hold_ms=max(22.0, down_dwell_ms),
+            after_up_ms=max(focus_wait_ms, release_ms),
+        )
+        if self._stop_event.is_set():
+            return
+        r, g, b = color_rgb
+        hex_str = f"#{r:02X}{g:02X}{b:02X}" if include_hash else f"{r:02X}{g:02X}{b:02X}"
+        self.backend.paste_text_and_enter(hex_str, settle_ms=22.0)
+        self.backend.sleep_ms(max(timing.color_change_ms, release_ms, 85.0))
+
+    def _swatch_matches(
+        self,
+        actual_rgb: tuple[int, int, int] | None,
+        target_rgb: tuple[int, int, int],
+        tol: float = 36.0,
+    ) -> bool:
+        if actual_rgb is None:
+            return True
+        dist = math.sqrt(
+            (actual_rgb[0] - target_rgb[0]) ** 2
+            + (actual_rgb[1] - target_rgb[1]) ** 2
+            + (actual_rgb[2] - target_rgb[2]) ** 2
+        )
+        stuck_black = max(actual_rgb) < 15 and max(target_rgb) > 45
+        return (dist <= tol) and not stuck_black
+
     def _switch_color(
         self,
         color_rgb: tuple[int, int, int],
@@ -614,20 +723,76 @@ class DrawingExecutor:
         release_ms: float,
     ) -> None:
         if profile.color_mode == "hex":
-            hx, hy = profile.hex_input.to_pixels(scr_w, scr_h, scr_x, scr_y)
-            self._safe_click(
-                hx,
-                hy,
-                move_settle_ms=timing.move_settle_ms,
-                hold_ms=max(18.0, down_dwell_ms),
-                after_up_ms=max(45.0, release_ms),
+            # 1. Try exact Hex copy-paste + Enter first
+            self._apply_hex_paste(
+                color_rgb=color_rgb,
+                profile=profile,
+                timing=timing,
+                scr_x=scr_x,
+                scr_y=scr_y,
+                scr_w=scr_w,
+                scr_h=scr_h,
+                down_dwell_ms=down_dwell_ms,
+                release_ms=release_ms,
+                include_hash=profile.hex_include_hash,
+                focus_wait_ms=55.0,
             )
-            if self._stop_event.is_set():
-                return
-            r, g, b = color_rgb
-            hex_str = f"#{r:02X}{g:02X}{b:02X}" if profile.hex_include_hash else f"{r:02X}{g:02X}{b:02X}"
-            self.backend.paste_text_and_enter(hex_str, settle_ms=20.0)
-            self.backend.sleep_ms(max(timing.color_change_ms, release_ms))
+
+            # 2. Closed-loop swatch check: retry Hex if Roblox dropped paste, then fallback to HSV
+            if profile.verify_live_feedback and self._screen_sampler is not None and not self._stop_event.is_set():
+                actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
+                if not self._swatch_matches(actual, color_rgb, tol=36.0):
+                    # Retry 1: longer focus wait with primary hash format
+                    self._apply_hex_paste(
+                        color_rgb=color_rgb,
+                        profile=profile,
+                        timing=timing,
+                        scr_x=scr_x,
+                        scr_y=scr_y,
+                        scr_w=scr_w,
+                        scr_h=scr_h,
+                        down_dwell_ms=max(down_dwell_ms, 26.0),
+                        release_ms=release_ms,
+                        include_hash=profile.hex_include_hash,
+                        focus_wait_ms=80.0,
+                    )
+                    actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
+
+                if not self._stop_event.is_set() and not self._swatch_matches(actual, color_rgb, tol=36.0):
+                    # Retry 2: alternate hash format (without '#' or with '#')
+                    self._apply_hex_paste(
+                        color_rgb=color_rgb,
+                        profile=profile,
+                        timing=timing,
+                        scr_x=scr_x,
+                        scr_y=scr_y,
+                        scr_w=scr_w,
+                        scr_h=scr_h,
+                        down_dwell_ms=max(down_dwell_ms, 26.0),
+                        release_ms=release_ms,
+                        include_hash=(not profile.hex_include_hash),
+                        focus_wait_ms=80.0,
+                    )
+                    actual = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
+
+                if not self._stop_event.is_set() and not self._swatch_matches(actual, color_rgb, tol=42.0):
+                    # Safety fallback: HSV Value-bar + square drag so color is NEVER skipped
+                    self._apply_hsv_pick(
+                        color_rgb=color_rgb,
+                        profile=profile,
+                        timing=timing,
+                        scr_x=scr_x,
+                        scr_y=scr_y,
+                        scr_w=scr_w,
+                        scr_h=scr_h,
+                        release_ms=release_ms,
+                        val_drag_px=12,
+                        val_dwell_ms=max(down_dwell_ms, 28.0),
+                        hsv_drag_px=5,
+                        hsv_dwell_ms=max(down_dwell_ms, 26.0),
+                        val_steps=5,
+                        hsv_steps=3,
+                    )
         else:
             self._apply_hsv_pick(
                 color_rgb=color_rgb,
@@ -647,20 +812,11 @@ class DrawingExecutor:
             )
 
             if profile.verify_live_feedback and self._screen_sampler is not None:
-                r, g, b = color_rgb
                 for attempt in range(3):
                     if self._stop_event.is_set():
                         break
                     actual_rgb = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
-                    if actual_rgb is None:
-                        break
-                    dist = math.sqrt(
-                        (actual_rgb[0] - r) ** 2
-                        + (actual_rgb[1] - g) ** 2
-                        + (actual_rgb[2] - b) ** 2
-                    )
-                    stuck_black = max(actual_rgb) < 15 and max(color_rgb) > 45
-                    if (dist <= 48.0 and not stuck_black) or attempt == 2:
+                    if self._swatch_matches(actual_rgb, color_rgb, tol=48.0) or attempt == 2:
                         break
 
                     # Auto-retry with wider Value-bar drag (14px, 30ms dwell) + HSV micro-drag (6px, 28ms dwell)
@@ -798,13 +954,31 @@ class DrawingExecutor:
                 idx += 1
                 continue
 
-            # Step 1: Move to stroke start and settle (add extra buffer on long jumps > 100px)
-            long_jump_bonus = 0.0
+            # Step 1: Smooth pen-UP glide + canvas hover-wiggle settle before pressing down.
+            # Prevents Roblox stale-lastPos diagonal streaks after clicking UI buttons/sliders/colors
+            # or jumping far across the canvas.
+            jump_dist = 0.0
+            from_outside = False
             if self._last_cmd_pos is not None:
-                if math.hypot(start_x - self._last_cmd_pos[0], start_y - self._last_cmd_pos[1]) > 100.0:
-                    long_jump_bonus = 8.0
-            self._move_tracked(start_x, start_y)
-            self.backend.sleep_ms(timing.move_settle_ms + long_jump_bonus)
+                lx, ly = self._last_cmd_pos
+                jump_dist = math.hypot(start_x - lx, start_y - ly)
+                from_outside = not (cx0 <= lx <= cx0 + cw and cy0 <= ly <= cy0 + ch) or self._is_pixel_in_safe_zone(
+                    lx, ly, cx0, cy0, cw, ch, zones
+                )
+
+            if from_outside or jump_dist > 70.0:
+                self._glide_pen_up(
+                    start_x,
+                    start_y,
+                    steps=5 if from_outside else 3,
+                    step_ms=12.0 if from_outside else 9.0,
+                    settle_ms=max(timing.move_settle_ms, 36.0 if from_outside else 24.0),
+                    hover_wiggle=True,
+                    clamp_bounds=(cx0, cy0, cx0 + cw, cy0 + ch),
+                )
+            else:
+                self._move_tracked(start_x, start_y)
+                self.backend.sleep_ms(max(timing.move_settle_ms, 18.0))
             if self._stop_event.is_set():
                 return
             if self._paused:
@@ -1122,6 +1296,16 @@ class DrawingExecutor:
                             )
                             continue
 
+                    # 0. Pre-exit canvas cooldown whenever leaving canvas for tool/brush/color change
+                    needs_tool = current_tool != ("bucket" if stroke.is_bucket_fill else "pencil")
+                    needs_brush = (not stroke.is_bucket_fill) and (
+                        current_brush is None
+                        or abs(stroke.brush_diameter_frac - current_brush) > 0.002
+                    )
+                    needs_color = current_color != stroke.color_rgb
+                    if (needs_tool or needs_brush or needs_color) and idx > 0:
+                        self.backend.sleep_ms(40.0)
+
                     # 1. Tool switch
                     desired_tool: Literal["pencil", "bucket"] = (
                         "bucket" if stroke.is_bucket_fill else "pencil"
@@ -1133,8 +1317,8 @@ class DrawingExecutor:
                             bx,
                             by,
                             move_settle_ms=timing.move_settle_ms,
-                            hold_ms=max(down_dwell_ms, 22.0),
-                            after_up_ms=max(timing.brush_change_ms, release_ms, 140.0),
+                            hold_ms=max(down_dwell_ms, 26.0),
+                            after_up_ms=max(timing.brush_change_ms, release_ms, 150.0),
                         )
                         current_tool = desired_tool
                         if self._stop_event.is_set():

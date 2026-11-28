@@ -162,6 +162,55 @@ def test_custom_draw_rect_keeps_all_strokes_inside_user_box() -> None:
     assert report.strokes_rendered == 1
 
 
+def test_closed_loop_hex_paste_retry_and_hsv_fallback() -> None:
+    profile = default_podiums_profile()
+    profile.color_mode = "hex"
+    profile.verify_live_feedback = True
+    timing = TIMING_PRESETS["balanced"]
+    backend = RecordingMockBackend(width=1920, height=1080, realtime=False)
+
+    # First Hex paste is swallowed (swatch stays black); second retry succeeds cleanly!
+    swatch_calls = {"n": 0}
+
+    def fake_sampler(bbox: tuple[int, int, int, int]) -> np.ndarray:
+        x0, y0, x1, y1 = bbox
+        w, h = max(1, x1 - x0), max(1, y1 - y0)
+        if h <= 20:
+            swatch_calls["n"] += 1
+            if swatch_calls["n"] == 1:
+                return np.full((h, w, 3), (0, 0, 0), dtype=np.uint8)
+            return np.full((h, w, 3), (221, 148, 14), dtype=np.uint8)
+        # Brush slider already matches target
+        strip = np.full((h, w, 3), (20, 20, 20), dtype=np.uint8)
+        fill_rows = int(round(h * 0.50))
+        strip[h - fill_rows :, :, :] = 248
+        return strip
+
+    executor = DrawingExecutor(backend=backend, screen_sampler=fake_sampler)
+    plan = _make_plan([
+        Stroke(
+            points=[(0.35, 0.45), (0.65, 0.45)],
+            color_rgb=(221, 148, 14),
+            brush_diameter_frac=0.059,
+            brush_tier_idx=0,
+        )
+    ])
+    res = executor.execute(plan, profile, timing, countdown_s=0.0)
+    assert res.state == "finished"
+    assert swatch_calls["n"] == 2
+    assert backend.pasted_texts == ["#DD940E", "#DD940E"]
+
+    # Also verify pen-UP hover glide happens BEFORE left_down when returning from Hex box to canvas!
+    paste_idx = max(i for i, (_, et, _) in enumerate(backend.events) if et == "paste_text_and_enter")
+    first_canvas_down = next(
+        i for i in range(paste_idx + 1, len(backend.events)) if backend.events[i][1] == "left_down"
+    )
+    pen_up_moves = [
+        ev for ev in backend.events[paste_idx + 1 : first_canvas_down] if ev[1] == "move_to"
+    ]
+    assert len(pen_up_moves) >= 5, f"Expected smooth pen-UP hover glide + wiggle, got {len(pen_up_moves)} moves"
+
+
 def test_podiums_auto_detect_on_real_screenshot() -> None:
     sample = Path(
         r"C:\Users\zhd75\.gemini\antigravity\brain\54330de5-5388-409c-8f96-4c5e92bbacfe\.user_uploaded\media_1795873422397_3bcee559.png"
@@ -176,7 +225,7 @@ def test_podiums_auto_detect_on_real_screenshot() -> None:
     assert abs(prof.canvas_rect.x1 - 0.5381) < 0.015
     assert abs(prof.canvas_rect.y1 - 0.7700) < 0.015
     assert prof.hsv_hue_reversed is True
-    assert prof.color_mode == "hsv"
+    assert prof.color_mode == "hex"
     assert prof.brush_min_value == 3
     assert prof.brush_max_value == 60
     assert prof.verify_live_feedback is True

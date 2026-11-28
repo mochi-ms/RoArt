@@ -512,14 +512,15 @@ class Win32InputBackend(InputBackend):
 
         try:
             if clipboard_written:
-                self._send_ctrl_combo(VK_V)
-                self.sleep_ms(max(settle_ms, 20.0))
+                self._send_ctrl_combo(VK_V, hold_ms=22.0)
+                # Keep clipboard intact long enough for Roblox to consume Ctrl+V cleanly
+                self.sleep_ms(max(settle_ms, 65.0))
             else:
                 self._type_unicode_fallback(text)
-                self.sleep_ms(settle_ms)
+                self.sleep_ms(max(settle_ms, 25.0))
 
-            self._tap_vk(VK_RETURN)
-            self.sleep_ms(settle_ms)
+            self._tap_vk(VK_RETURN, hold_ms=22.0)
+            self.sleep_ms(max(settle_ms, 45.0))
         finally:
             if clipboard_written and saved_text is not None:
                 if self._open_clipboard_retry():

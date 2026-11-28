@@ -40,7 +40,7 @@ def default_podiums_profile() -> WhiteboardProfile:
         value_bar=NormalizedRect(0.6484, 0.5573, 0.6602, 0.7066),
         color_preview_swatch=NormalizedPoint(0.5680, 0.7431),
         layer_add_btn=NormalizedPoint(0.6508, 0.3925),
-        color_mode="hsv",
+        color_mode="hex",
         hex_include_hash=True,
         use_bucket_bg=False,
         use_safe_zones=True,
@@ -100,15 +100,14 @@ class ProfileStore:
             schema_v = int(raw.get("schema_version", 1))
             profiles = dict(builtins)
             for name, pdata in raw.get("profiles", {}).items():
-                if schema_v < 3 and name == "Podiums 16:9 (Default)":
-                    # Refresh built-in Podiums profile with Codex-verified v3 HSV bounds & settings
+                if schema_v < 4 and name == "Podiums 16:9 (Default)":
                     continue
                 prof = WhiteboardProfile.from_dict(pdata)
-                if schema_v < 3:
-                    # Migrate legacy v1/v2 profiles away from read-only Hex & logical DPI mismatch
+                if schema_v < 4:
                     if "Podiums" in name:
-                        prof.color_mode = "hsv"
+                        prof.color_mode = "hex"
                         prof.use_bucket_bg = False
+                        prof.verify_live_feedback = True
                     prof.monitor_left = 0
                     prof.monitor_top = 0
                     prof.monitor_width = 0
@@ -117,7 +116,7 @@ class ProfileStore:
             active_name = raw.get("active_profile", active_name)
             if active_name not in profiles:
                 active_name = next(iter(profiles))
-            if "timing" in raw:
+            if "timing" in raw and schema_v >= 4:
                 timing = TimingProfile.from_dict(raw["timing"])
             return profiles, active_name, timing
         except Exception:
@@ -131,7 +130,7 @@ class ProfileStore:
     ) -> None:
         self.config_dir.mkdir(parents=True, exist_ok=True)
         payload = {
-            "schema_version": 3,
+            "schema_version": 4,
             "active_profile": active_name,
             "timing": timing.to_dict(),
             "profiles": {name: p.to_dict() for name, p in profiles.items()},

@@ -903,7 +903,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._seg_timing)
 
         self._seg_color_mode = SegmentedControl(
-            [("hsv", "HSV 클릭 (Podiums 권장)"), ("hex", "헥스 (일반 보드)")],
+            [("hex", "헥스 복붙 (자동보정)"), ("hsv", "HSV 직접 클릭")],
             parent=page,
         )
         self._seg_color_mode.changed.connect(self._on_target_param_changed)

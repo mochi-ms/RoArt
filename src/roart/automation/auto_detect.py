@@ -588,7 +588,7 @@ def detect_podiums_layout(screenshot_rgb: np.ndarray) -> WhiteboardProfile | Non
         value_bar=norm_rect(val_px),
         color_preview_swatch=norm_pt(swatch_px),
         layer_add_btn=norm_pt(layer_px),
-        color_mode="hsv",
+        color_mode="hex",
         hex_include_hash=True,
         use_bucket_bg=False,
         use_safe_zones=True,

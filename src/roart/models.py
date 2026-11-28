@@ -113,7 +113,7 @@ class WhiteboardProfile:
         default_factory=lambda: NormalizedPoint(0.5680, 0.7431)
     )
     layer_add_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.6508, 0.3925))
-    color_mode: Literal["hex", "hsv"] = "hsv"
+    color_mode: Literal["hex", "hsv"] = "hex"
     hex_include_hash: bool = True
     use_bucket_bg: bool = False
     use_safe_zones: bool = True
@@ -194,7 +194,7 @@ class WhiteboardProfile:
                 else NormalizedPoint(0.5680, 0.7431)
             ),
             layer_add_btn=NormalizedPoint.from_dict(data["layer_add_btn"]),
-            color_mode=data.get("color_mode", "hsv"),
+            color_mode=data.get("color_mode", "hex"),
             hex_include_hash=bool(data.get("hex_include_hash", True)),
             use_bucket_bg=bool(data.get("use_bucket_bg", False)),
             use_safe_zones=bool(data.get("use_safe_zones", True)),
@@ -217,14 +217,14 @@ class TimingProfile:
 
     preset_name: str = "Balanced (60fps)"
     target_fps: int = 60
-    move_settle_ms: float = 8.0
-    down_dwell_ms: float = 18.0
+    move_settle_ms: float = 22.0
+    down_dwell_ms: float = 24.0
     drag_step_px: float = 6.0
-    drag_step_ms: float = 2.5
-    end_dwell_ms: float = 10.0
-    after_up_ms: float = 24.0
-    color_change_ms: float = 95.0
-    brush_change_ms: float = 75.0
+    drag_step_ms: float = 3.0
+    end_dwell_ms: float = 16.0
+    after_up_ms: float = 34.0
+    color_change_ms: float = 100.0
+    brush_change_ms: float = 95.0
     min_drag_for_dot_px: float = 1.5
     failsafe_jump_px: int = 180
 
@@ -244,38 +244,38 @@ TIMING_PRESETS: dict[str, TimingProfile] = {
     "turbo": TimingProfile(
         preset_name="Turbo (120fps+)",
         target_fps=120,
-        move_settle_ms=5.0,
-        down_dwell_ms=12.0,
+        move_settle_ms=14.0,
+        down_dwell_ms=16.0,
         drag_step_px=8.0,
-        drag_step_ms=1.5,
-        end_dwell_ms=7.0,
-        after_up_ms=16.0,
-        color_change_ms=70.0,
-        brush_change_ms=55.0,
+        drag_step_ms=2.0,
+        end_dwell_ms=10.0,
+        after_up_ms=22.0,
+        color_change_ms=80.0,
+        brush_change_ms=70.0,
     ),
     "balanced": TimingProfile(
         preset_name="Balanced (60fps)",
         target_fps=60,
-        move_settle_ms=8.0,
-        down_dwell_ms=18.0,
+        move_settle_ms=22.0,
+        down_dwell_ms=24.0,
         drag_step_px=6.0,
-        drag_step_ms=2.5,
-        end_dwell_ms=10.0,
-        after_up_ms=24.0,
-        color_change_ms=95.0,
-        brush_change_ms=75.0,
+        drag_step_ms=3.0,
+        end_dwell_ms=16.0,
+        after_up_ms=34.0,
+        color_change_ms=100.0,
+        brush_change_ms=95.0,
     ),
     "safe": TimingProfile(
         preset_name="Ultra-Safe (Low FPS)",
         target_fps=40,
-        move_settle_ms=12.0,
-        down_dwell_ms=26.0,
+        move_settle_ms=30.0,
+        down_dwell_ms=32.0,
         drag_step_px=5.0,
-        drag_step_ms=4.0,
-        end_dwell_ms=14.0,
-        after_up_ms=34.0,
-        color_change_ms=135.0,
-        brush_change_ms=105.0,
+        drag_step_ms=4.5,
+        end_dwell_ms=20.0,
+        after_up_ms=44.0,
+        color_change_ms=140.0,
+        brush_change_ms=120.0,
     ),
 }
 
