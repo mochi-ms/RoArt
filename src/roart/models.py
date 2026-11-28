@@ -1,0 +1,396 @@
+"""Core data structures shared across RoArt engine, automation, and UI."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from typing import Any, Literal
+
+
+@dataclass(frozen=True)
+class NormalizedPoint:
+    """Point normalized to [0.0, 1.0] relative to screen or canvas."""
+
+    x: float
+    y: float
+
+    def to_pixels(self, width: int, height: int, ox: int = 0, oy: int = 0) -> tuple[int, int]:
+        return (int(round(ox + self.x * width)), int(round(oy + self.y * height)))
+
+    def to_dict(self) -> dict[str, float]:
+        return {"x": self.x, "y": self.y}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NormalizedPoint:
+        return cls(x=float(data["x"]), y=float(data["y"]))
+
+
+@dataclass(frozen=True)
+class NormalizedRect:
+    """Rectangle normalized to [0.0, 1.0]."""
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+    @property
+    def width(self) -> float:
+        return max(0.0, self.x1 - self.x0)
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.y1 - self.y0)
+
+    def contains(self, x: float, y: float, pad: float = 0.0) -> bool:
+        return (self.x0 - pad) <= x <= (self.x1 + pad) and (self.y0 - pad) <= y <= (self.y1 + pad)
+
+    def to_pixel_rect(self, width: int, height: int, ox: int = 0, oy: int = 0) -> tuple[int, int, int, int]:
+        return (
+            int(round(ox + self.x0 * width)),
+            int(round(oy + self.y0 * height)),
+            int(round(ox + self.x1 * width)),
+            int(round(oy + self.y1 * height)),
+        )
+
+    def to_dict(self) -> dict[str, float]:
+        return {"x0": self.x0, "y0": self.y0, "x1": self.x1, "y1": self.y1}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NormalizedRect:
+        return cls(
+            x0=float(data["x0"]),
+            y0=float(data["y0"]),
+            x1=float(data["x1"]),
+            y1=float(data["y1"]),
+        )
+
+
+@dataclass
+class SafeZone:
+    """Overlay exclusion zone inside the whiteboard canvas (canvas-normalized 0..1)."""
+
+    name: str
+    rect: NormalizedRect
+    enabled: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "rect": self.rect.to_dict(), "enabled": self.enabled}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SafeZone:
+        return cls(
+            name=str(data["name"]),
+            rect=NormalizedRect.from_dict(data["rect"]),
+            enabled=bool(data.get("enabled", True)),
+        )
+
+
+@dataclass
+class WhiteboardProfile:
+    """Calibration profile mapping normalized UI controls on a target screen/window."""
+
+    name: str
+    canvas_rect: NormalizedRect
+    safe_zones: list[SafeZone] = field(default_factory=list)
+    pencil_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.5156, 0.4364))
+    eraser_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.5156, 0.4904))
+    bucket_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.5156, 0.5444))
+    slider_top: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.2358, 0.3868))
+    slider_bottom: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.2358, 0.5732))
+    brush_min_value: int = 3
+    brush_max_value: int = 60
+    brush_min_diameter_frac: float = 0.0065
+    brush_max_diameter_frac: float = 0.1120
+    hex_input: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.6380, 0.7420))
+    hsv_square: NormalizedRect = field(
+        default_factory=lambda: NormalizedRect(0.5537, 0.5592, 0.6416, 0.7300)
+    )
+    hsv_hue_reversed: bool = True
+    value_bar: NormalizedRect = field(
+        default_factory=lambda: NormalizedRect(0.6475, 0.5592, 0.6621, 0.7160)
+    )
+    layer_add_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.6508, 0.3929))
+    color_mode: Literal["hex", "hsv"] = "hex"
+    hex_include_hash: bool = True
+    use_bucket_bg: bool = True
+    use_safe_zones: bool = True
+    # Optional reference monitor rectangle in virtual desktop pixels (0 = primary monitor)
+    monitor_left: int = 0
+    monitor_top: int = 0
+    monitor_width: int = 0
+    monitor_height: int = 0
+
+    def slider_fraction_for_diameter(self, diameter_frac: float) -> float:
+        """Map desired canvas-relative brush diameter fraction to slider t in [0=bottom/min, 1=top/max]."""
+        span = max(1e-6, self.brush_max_diameter_frac - self.brush_min_diameter_frac)
+        t = (diameter_frac - self.brush_min_diameter_frac) / span
+        return max(0.0, min(1.0, t))
+
+    def slider_point_for_diameter(self, diameter_frac: float) -> NormalizedPoint:
+        t = self.slider_fraction_for_diameter(diameter_frac)
+        x = self.slider_bottom.x + t * (self.slider_top.x - self.slider_bottom.x)
+        y = self.slider_bottom.y + t * (self.slider_top.y - self.slider_bottom.y)
+        return NormalizedPoint(x, y)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "canvas_rect": self.canvas_rect.to_dict(),
+            "safe_zones": [z.to_dict() for z in self.safe_zones],
+            "pencil_btn": self.pencil_btn.to_dict(),
+            "eraser_btn": self.eraser_btn.to_dict(),
+            "bucket_btn": self.bucket_btn.to_dict(),
+            "slider_top": self.slider_top.to_dict(),
+            "slider_bottom": self.slider_bottom.to_dict(),
+            "brush_min_value": self.brush_min_value,
+            "brush_max_value": self.brush_max_value,
+            "brush_min_diameter_frac": self.brush_min_diameter_frac,
+            "brush_max_diameter_frac": self.brush_max_diameter_frac,
+            "hex_input": self.hex_input.to_dict(),
+            "hsv_square": self.hsv_square.to_dict(),
+            "hsv_hue_reversed": self.hsv_hue_reversed,
+            "value_bar": self.value_bar.to_dict(),
+            "layer_add_btn": self.layer_add_btn.to_dict(),
+            "color_mode": self.color_mode,
+            "hex_include_hash": self.hex_include_hash,
+            "use_bucket_bg": self.use_bucket_bg,
+            "use_safe_zones": self.use_safe_zones,
+            "monitor_left": self.monitor_left,
+            "monitor_top": self.monitor_top,
+            "monitor_width": self.monitor_width,
+            "monitor_height": self.monitor_height,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WhiteboardProfile:
+        return cls(
+            name=str(data.get("name", "Custom")),
+            canvas_rect=NormalizedRect.from_dict(data["canvas_rect"]),
+            safe_zones=[SafeZone.from_dict(z) for z in data.get("safe_zones", [])],
+            pencil_btn=NormalizedPoint.from_dict(data["pencil_btn"]),
+            eraser_btn=NormalizedPoint.from_dict(data["eraser_btn"]),
+            bucket_btn=NormalizedPoint.from_dict(data["bucket_btn"]),
+            slider_top=NormalizedPoint.from_dict(data["slider_top"]),
+            slider_bottom=NormalizedPoint.from_dict(data["slider_bottom"]),
+            brush_min_value=int(data.get("brush_min_value", 3)),
+            brush_max_value=int(data.get("brush_max_value", 60)),
+            brush_min_diameter_frac=float(data.get("brush_min_diameter_frac", 0.0065)),
+            brush_max_diameter_frac=float(data.get("brush_max_diameter_frac", 0.1120)),
+            hex_input=NormalizedPoint.from_dict(data["hex_input"]),
+            hsv_square=NormalizedRect.from_dict(data["hsv_square"]),
+            hsv_hue_reversed=bool(data.get("hsv_hue_reversed", True)),
+            value_bar=NormalizedRect.from_dict(data["value_bar"]),
+            layer_add_btn=NormalizedPoint.from_dict(data["layer_add_btn"]),
+            color_mode=data.get("color_mode", "hex"),
+            hex_include_hash=bool(data.get("hex_include_hash", True)),
+            use_bucket_bg=bool(data.get("use_bucket_bg", True)),
+            use_safe_zones=bool(data.get("use_safe_zones", True)),
+            monitor_left=int(data.get("monitor_left", 0)),
+            monitor_top=int(data.get("monitor_top", 0)),
+            monitor_width=int(data.get("monitor_width", 0)),
+            monitor_height=int(data.get("monitor_height", 0)),
+        )
+
+
+@dataclass
+class TimingProfile:
+    """Frame-synchronized input timing profile to eliminate Roblox stray-line bugs."""
+
+    preset_name: str = "Balanced (60fps)"
+    target_fps: int = 60
+    move_settle_ms: float = 8.0
+    down_dwell_ms: float = 18.0
+    drag_step_px: float = 6.0
+    drag_step_ms: float = 2.5
+    end_dwell_ms: float = 10.0
+    after_up_ms: float = 24.0
+    color_change_ms: float = 95.0
+    brush_change_ms: float = 75.0
+    min_drag_for_dot_px: float = 1.5
+    failsafe_jump_px: int = 180
+
+    def min_safe_release_ms(self) -> float:
+        """Minimum release pause to cross at least 1 Roblox render frame cleanly."""
+        return (1000.0 / max(24, self.target_fps)) * 1.25
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TimingProfile:
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+
+
+TIMING_PRESETS: dict[str, TimingProfile] = {
+    "turbo": TimingProfile(
+        preset_name="Turbo (120fps+)",
+        target_fps=120,
+        move_settle_ms=5.0,
+        down_dwell_ms=12.0,
+        drag_step_px=8.0,
+        drag_step_ms=1.5,
+        end_dwell_ms=7.0,
+        after_up_ms=16.0,
+        color_change_ms=70.0,
+        brush_change_ms=55.0,
+    ),
+    "balanced": TimingProfile(
+        preset_name="Balanced (60fps)",
+        target_fps=60,
+        move_settle_ms=8.0,
+        down_dwell_ms=18.0,
+        drag_step_px=6.0,
+        drag_step_ms=2.5,
+        end_dwell_ms=10.0,
+        after_up_ms=24.0,
+        color_change_ms=95.0,
+        brush_change_ms=75.0,
+    ),
+    "safe": TimingProfile(
+        preset_name="Ultra-Safe (Low FPS)",
+        target_fps=40,
+        move_settle_ms=12.0,
+        down_dwell_ms=26.0,
+        drag_step_px=5.0,
+        drag_step_ms=4.0,
+        end_dwell_ms=14.0,
+        after_up_ms=34.0,
+        color_change_ms=135.0,
+        brush_change_ms=105.0,
+    ),
+}
+
+
+@dataclass
+class StyleConfig:
+    """Photo-to-Art preprocessing settings."""
+
+    style_mode: Literal["original", "anime", "oil", "watercolor", "sketch"] = "original"
+    strength: float = 0.65
+    brightness: float = 0.0
+    contrast: float = 1.04
+    saturation: float = 1.08
+    sharpness: float = 0.20
+    lineart_weight: float = 0.35
+    fit_mode: Literal["cover", "contain", "stretch"] = "cover"
+    bg_fill_rgb: tuple[int, int, int] = (255, 255, 255)
+
+
+@dataclass
+class RenderConfig:
+    """Stroke synthesis and quality-vs-speed parameters."""
+
+    engine_mode: Literal["painterly", "vector_anime", "precision_rle", "fast_sketch"] = "painterly"
+    quality_preset: Literal["fast", "balanced", "high", "ultra"] = "balanced"
+    canvas_res: int = 384
+    num_colors: int = 64
+    brush_tiers: list[float] = field(default_factory=lambda: [0.065, 0.032, 0.016, 0.008])
+    max_strokes: int = 2400
+    detail_error_threshold: float = 6.5
+    edge_boost: float = 1.65
+    add_lineart_pass: bool = False
+    use_bucket_bg: bool = True
+    respect_safe_zones: bool = True
+    safe_inset_frame: bool = False  # If True, frames entire artwork strictly inside obstacle-free inner box
+
+    @classmethod
+    def from_preset(
+        cls,
+        preset: Literal["fast", "balanced", "high", "ultra"],
+        engine_mode: Literal["painterly", "vector_anime", "precision_rle", "fast_sketch"] = "painterly",
+        min_brush_frac: float = 0.0065,
+    ) -> RenderConfig:
+        b_min = max(0.0055, min_brush_frac)
+        b_small = max(0.0080, b_min * 1.25)
+        b_mid = min(0.045, max(0.022, b_min * 4.5))
+        b_large = min(0.095, max(0.055, b_min * 9.5))
+        if preset == "fast":
+            return cls(
+                engine_mode=engine_mode,
+                quality_preset="fast",
+                canvas_res=320,
+                num_colors=36,
+                brush_tiers=[b_large, b_mid, max(0.012, b_small * 1.4)],
+                max_strokes=1100,
+                detail_error_threshold=10.0,
+                edge_boost=1.5,
+            )
+        if preset == "high":
+            return cls(
+                engine_mode=engine_mode,
+                quality_preset="high",
+                canvas_res=416,
+                num_colors=96,
+                brush_tiers=[b_large, b_mid, max(0.014, b_min * 2.2), max(0.0070, b_min * 1.08)],
+                max_strokes=3800,
+                detail_error_threshold=4.5,
+                edge_boost=1.8,
+            )
+        if preset == "ultra":
+            return cls(
+                engine_mode=engine_mode,
+                quality_preset="ultra",
+                canvas_res=448,
+                num_colors=128,
+                brush_tiers=[b_large, b_mid, max(0.015, b_min * 2.4), b_min],
+                max_strokes=5400,
+                detail_error_threshold=3.2,
+                edge_boost=2.0,
+            )
+        return cls(
+            engine_mode=engine_mode,
+            quality_preset="balanced",
+            canvas_res=384,
+            num_colors=64,
+            brush_tiers=[b_large, b_mid, max(0.016, b_min * 2.5), b_small],
+            max_strokes=2400,
+            detail_error_threshold=6.5,
+            edge_boost=1.65,
+        )
+
+
+@dataclass
+class Stroke:
+    """Single continuous pen stroke or bucket fill in canvas-normalized coordinates."""
+
+    points: list[tuple[float, float]]
+    color_rgb: tuple[int, int, int]
+    brush_diameter_frac: float
+    brush_tier_idx: int = 0
+    is_bucket_fill: bool = False
+    pass_name: str = ""
+
+    @property
+    def hex_color(self) -> str:
+        r, g, b = self.color_rgb
+        return f"#{r:02X}{g:02X}{b:02X}"
+
+
+@dataclass
+class RenderStats:
+    """Quality, efficiency, and timing telemetry for a generated PaintPlan."""
+
+    stroke_count: int
+    point_count: int
+    color_count: int
+    color_switches: int
+    brush_switches: int
+    estimated_seconds: float
+    ssim_score: float
+    psnr_db: float
+    mean_delta_e: float
+    clipped_strokes: int = 0
+    compute_ms: float = 0.0
+
+
+@dataclass
+class PaintPlan:
+    """Complete drawing plan ready for preview and execution."""
+
+    strokes: list[Stroke]
+    palette_rgb: list[tuple[int, int, int]]
+    background_rgb: tuple[int, int, int]
+    styled_image: Any  # np.ndarray (H, W, 3) uint8 RGB
+    simulated_canvas: Any  # np.ndarray (H, W, 3) uint8 RGB
+    stats: RenderStats
+    canvas_res: int

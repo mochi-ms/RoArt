@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roart"
+version = "1.0.0"
+description = "High-quality, fast, frame-safe automatic whiteboard painter for Roblox Podiums"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.7.0",
+    "opencv-python-headless>=4.9.0",
+    "numpy>=1.26.0",
+    "pillow>=10.3.0",
+    "scipy>=1.13.0",
+]
+
+[project.scripts]
+roart = "roart.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests"]
