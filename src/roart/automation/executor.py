@@ -11,7 +11,12 @@ from typing import Callable, Literal
 
 import numpy as np
 
-from roart.automation.win32_input import HighResTimer, InputBackend, Win32InputBackend
+from roart.automation.win32_input import (
+    HighResTimer,
+    InputBackend,
+    Win32InputBackend,
+    capture_screen_rgb,
+)
 from roart.models import (
     PaintPlan,
     RenderStats,
@@ -39,8 +44,20 @@ class ExecutionProgress:
 class DrawingExecutor:
     """Thread-safe, frame-synchronized stroke executor guaranteeing zero stray lines."""
 
-    def __init__(self, backend: InputBackend | None = None) -> None:
+    def __init__(
+        self,
+        backend: InputBackend | None = None,
+        screen_sampler: Callable[[tuple[int, int, int, int]], np.ndarray] | None = None,
+    ) -> None:
         self.backend: InputBackend = backend if backend is not None else Win32InputBackend()
+        if screen_sampler is not None:
+            self._screen_sampler: Callable[[tuple[int, int, int, int]], np.ndarray] | None = (
+                screen_sampler
+            )
+        elif isinstance(self.backend, Win32InputBackend):
+            self._screen_sampler = capture_screen_rgb
+        else:
+            self._screen_sampler = None
         self._lock = threading.Lock()
         self._running = False
         self._paused = False
@@ -175,11 +192,14 @@ class DrawingExecutor:
         ch: int,
         step_px: float,
         zones: list[SafeZone],
+        draw_box: tuple[int, int, int, int] | None = None,
     ) -> list[list[tuple[int, int]]]:
         """Subdivide stroke segments to <= step_px and split cleanly around SafeZones."""
         if not stroke.points:
             return []
 
+        dx0, dy0, dw, dh = draw_box if draw_box is not None else (cx0, cy0, cw, ch)
+        custom_box = draw_box is not None and draw_box != (cx0, cy0, cw, ch)
         max_step = max(1.0, float(step_px))
         subpaths: list[list[tuple[int, int]]] = []
         current: list[tuple[int, int]] = []
@@ -188,10 +208,10 @@ class DrawingExecutor:
             nonlocal current
             cu = max(0.0, min(1.0, float(u)))
             cv = max(0.0, min(1.0, float(v)))
-            px, py = self._canvas_to_screen(cu, cv, cx0, cy0, cw, ch)
-            blocked = self._is_norm_in_safe_zone(cu, cv, zones) or self._is_pixel_in_safe_zone(
-                px, py, cx0, cy0, cw, ch, zones
-            )
+            px, py = self._canvas_to_screen(cu, cv, dx0, dy0, dw, dh)
+            blocked = self._is_pixel_in_safe_zone(px, py, cx0, cy0, cw, ch, zones)
+            if not custom_box:
+                blocked = blocked or self._is_norm_in_safe_zone(cu, cv, zones)
             if blocked:
                 if current:
                     subpaths.append(current)
@@ -206,8 +226,8 @@ class DrawingExecutor:
         for i in range(len(stroke.points) - 1):
             ua, va = stroke.points[i]
             ub, vb = stroke.points[i + 1]
-            xa, ya = self._canvas_to_screen(ua, va, cx0, cy0, cw, ch)
-            xb, yb = self._canvas_to_screen(ub, vb, cx0, cy0, cw, ch)
+            xa, ya = self._canvas_to_screen(ua, va, dx0, dy0, dw, dh)
+            xb, yb = self._canvas_to_screen(ub, vb, dx0, dy0, dw, dh)
             dist = math.hypot(xb - xa, yb - ya)
             steps = max(1, int(math.ceil(dist / max_step)))
             for s in range(1, steps + 1):
@@ -218,6 +238,99 @@ class DrawingExecutor:
             subpaths.append(current)
 
         return subpaths
+
+    # ------------------------------------------------------------------
+    # Closed-loop live visual feedback readers
+    # ------------------------------------------------------------------
+    def _read_slider_fill_ratio(
+        self,
+        profile: WhiteboardProfile,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+    ) -> float | None:
+        """Read actual white-bar fill fraction [0.0=bottom/min, 1.0=top/max] from the brush slider."""
+        if self._screen_sampler is None:
+            return None
+        top_x, top_y = profile.slider_top.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        bot_x, bot_y = profile.slider_bottom.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        cx = int(round((top_x + bot_x) * 0.5))
+        y0 = min(top_y, bot_y)
+        y1 = max(top_y, bot_y)
+        if y1 - y0 < 8:
+            return None
+
+        bbox = (cx - 6, y0, cx + 6, y1 + 1)
+        try:
+            crop = self._screen_sampler(bbox)
+        except Exception:
+            return None
+
+        if crop is None or crop.ndim < 3 or crop.shape[0] < 6 or crop.shape[1] < 1:
+            return None
+
+        rgb = np.asarray(crop[:, :, :3], dtype=np.float32)
+        h = int(rgb.shape[0])
+        row_mean = rgb.mean(axis=(1, 2))
+        row_sat = (rgb.max(axis=2) - rgb.min(axis=2)).mean(axis=1)
+
+        is_bright = (row_mean > 185.0) & (row_sat < 45.0)
+        has_dark = bool(np.any(row_mean < 80.0))
+        has_bright = bool(np.any(is_bright))
+
+        # If neither dark track nor bright white bar is visible, the slider is occluded/unreadable.
+        if not has_dark and not has_bright:
+            return None
+        if not has_bright:
+            return 0.0
+
+        # Scan bottom-up: digits ("10", "25") sit inside the bottom ~25% in dark text over the
+        # white bar, so locate bright rows inside the bottom 25% first, then walk continuously
+        # upward to find the topmost white fill edge (ignoring any top-edge glare).
+        digit_band_top = int(0.75 * h)
+        bottom_bright = np.where(is_bright[digit_band_top:])[0]
+        if bottom_bright.size == 0:
+            return 0.0
+
+        top_bright_row = int(digit_band_top + bottom_bright[0])
+        dark_streak = 0
+        for r in range(top_bright_row - 1, -1, -1):
+            if is_bright[r]:
+                top_bright_row = r
+                dark_streak = 0
+            else:
+                dark_streak += 1
+                if dark_streak > 2:
+                    break
+
+        ratio = (h - top_bright_row) / float(h)
+        return max(0.0, min(1.0, float(ratio)))
+
+    def _read_color_swatch_rgb(
+        self,
+        profile: WhiteboardProfile,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+    ) -> tuple[int, int, int] | None:
+        """Read median RGB from the 10x10 region centered on the live color preview swatch."""
+        if self._screen_sampler is None:
+            return None
+        sx, sy = profile.color_preview_swatch.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        bbox = (sx - 5, sy - 5, sx + 5, sy + 5)
+        try:
+            crop = self._screen_sampler(bbox)
+        except Exception:
+            return None
+
+        if crop is None or crop.ndim < 3 or crop.size < 3:
+            return None
+
+        pixels = np.asarray(crop[:, :, :3], dtype=np.float32).reshape(-1, 3)
+        med = np.median(pixels, axis=0)
+        return (int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2]))))
 
     # ------------------------------------------------------------------
     # UI control actions (Tool, Brush Slider, Color)
@@ -246,12 +359,48 @@ class DrawingExecutor:
                 return max(lo + 1, min(hi - 1, int(round(val))))
             return max(lo, min(hi, int(round(val))))
 
-        hsv_x = clamp_interior(hx0 + hx_frac * (hx1 - hx0), hx0, hx1)
-        hsv_y = clamp_interior(hy0 + hy_frac * (hy1 - hy0), hy0, hy1)
+        if s < 0.04:
+            # Pure grayscale / near-white: lock cleanly to bottom-center of the HSV square
+            hsv_x = int(round((hx0 + hx1) * 0.5))
+            hsv_y = max(hy0 + 1, hy1 - 2) if (hy1 - hy0 >= 4) else hy1
+        else:
+            hsv_x = clamp_interior(hx0 + hx_frac * (hx1 - hx0), hx0, hx1)
+            hsv_y = clamp_interior(hy0 + hy_frac * (hy1 - hy0), hy0, hy1)
 
         val_x = int(round((vx0 + vx1) * 0.5))
         val_y = clamp_interior(vy0 + vy_frac * (vy1 - vy0), vy0, vy1)
         return (hsv_x, hsv_y), (val_x, val_y)
+
+    def _drag_slider_vertical(
+        self,
+        cx: int,
+        sy: int,
+        ty: int,
+        timing: TimingProfile,
+        hold_ms: float,
+        release_ms: float,
+    ) -> None:
+        """Execute one strictly-vertical centerline drag along the brush slider pill."""
+        self._move_tracked(cx, sy)
+        self.backend.sleep_ms(max(timing.move_settle_ms, 14.0))
+        if self._stop_event.is_set():
+            return
+
+        self._press_down()
+        try:
+            self.backend.sleep_ms(hold_ms)
+            dist = abs(ty - sy)
+            steps = max(4, int(math.ceil(dist / 4.0)))
+            for s in range(1, steps + 1):
+                if self._stop_event.is_set():
+                    break
+                t = s / float(steps)
+                ny = int(round(sy + (ty - sy) * t))
+                self._move_tracked(cx, ny)
+                self.backend.sleep_ms(max(timing.drag_step_ms, 4.0))
+            self.backend.sleep_ms(max(timing.end_dwell_ms, 22.0))
+        finally:
+            self._release_up(max(timing.brush_change_ms, release_ms, 100.0))
 
     def _adjust_brush_slider(
         self,
@@ -266,46 +415,191 @@ class DrawingExecutor:
         down_dwell_ms: float,
         release_ms: float,
     ) -> tuple[int, int]:
+        """Strictly vertical drag inside brush slider with closed-loop visual auto-correction."""
+        target_t = profile.slider_fraction_for_diameter(diameter_frac)
         target_pt = profile.slider_point_for_diameter(diameter_frac)
-        tx, ty = target_pt.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        _, raw_ty = target_pt.to_pixels(scr_w, scr_h, scr_x, scr_y)
         top_x, top_y = profile.slider_top.to_pixels(scr_w, scr_h, scr_x, scr_y)
         bot_x, bot_y = profile.slider_bottom.to_pixels(scr_w, scr_h, scr_x, scr_y)
 
+        # Lock X strictly to slider pill center and keep Y safely inside rounded pill ends
+        cx = int(round((top_x + bot_x) * 0.5))
+        y_lo = min(top_y, bot_y) + 5
+        y_hi = max(top_y, bot_y) - 5
+        if y_lo > y_hi:
+            y_lo, y_hi = min(top_y, bot_y), max(top_y, bot_y)
+
+        ty = max(y_lo, min(y_hi, raw_ty))
         if last_slider_xy is not None:
-            sx, sy = last_slider_xy
+            sy = max(y_lo, min(y_hi, last_slider_xy[1]))
         else:
-            sx = int(round((top_x + bot_x) * 0.5))
-            sy = int(round((top_y + bot_y) * 0.5))
+            sy = int(round((y_lo + y_hi) * 0.5))
 
-        # Ensure a small drag along the track even when starting near target
-        if math.hypot(tx - sx, ty - sy) < 3.0:
-            mid_y = int(round((top_y + bot_y) * 0.5))
-            nudge = 4 if ty <= mid_y else -4
-            sy = max(min(top_y, bot_y), min(max(top_y, bot_y), ty + nudge))
-            sx = tx
+        # Podiums brush slider requires a drag (stationary click does not update value)
+        if abs(ty - sy) < 8:
+            mid_y = int(round((y_lo + y_hi) * 0.5))
+            sy = max(y_lo, min(y_hi, ty + (10 if ty <= mid_y else -10)))
 
-        self._move_tracked(sx, sy)
-        self.backend.sleep_ms(timing.move_settle_ms)
+        self._drag_slider_vertical(
+            cx=cx,
+            sy=sy,
+            ty=ty,
+            timing=timing,
+            hold_ms=max(down_dwell_ms, 26.0),
+            release_ms=release_ms,
+        )
 
-        self._press_down()
-        try:
-            self.backend.sleep_ms(down_dwell_ms)
-            dist = math.hypot(tx - sx, ty - sy)
-            step_px = max(1.0, float(timing.drag_step_px))
-            steps = max(1, int(math.ceil(dist / step_px)))
-            for s in range(1, steps + 1):
+        final_y = ty
+        if profile.verify_live_feedback and self._screen_sampler is not None:
+            for attempt in range(3):
                 if self._stop_event.is_set():
                     break
-                t = s / float(steps)
-                nx = int(round(sx + (tx - sx) * t))
-                ny = int(round(sy + (ty - sy) * t))
-                self._move_tracked(nx, ny)
-                self.backend.sleep_ms(timing.drag_step_ms)
-            self.backend.sleep_ms(timing.end_dwell_ms)
-        finally:
-            self._release_up(max(timing.brush_change_ms, release_ms))
+                self.backend.sleep_ms(65.0)
+                if self._stop_event.is_set():
+                    break
+                actual_t = self._read_slider_fill_ratio(profile, scr_x, scr_y, scr_w, scr_h)
+                if actual_t is None or abs(actual_t - target_t) <= 0.08 or attempt == 2:
+                    break
 
-        return (tx, ty)
+                # Estimate current fill row and perform proportional auto-correction strictly on cx
+                y_actual = int(round(bot_y + actual_t * (top_y - bot_y)))
+                y_actual = max(y_lo, min(y_hi, y_actual))
+
+                if attempt == 0:
+                    corr_ty = ty
+                else:
+                    # Apply small proportional compensation if first correction still fell short
+                    err_px = (actual_t - target_t) * (bot_y - top_y)
+                    corr_ty = max(y_lo, min(y_hi, int(round(ty + 0.35 * err_px))))
+
+                if abs(corr_ty - y_actual) < 8:
+                    mid_y = int(round((y_lo + y_hi) * 0.5))
+                    y_actual = max(y_lo, min(y_hi, corr_ty + (10 if corr_ty <= mid_y else -10)))
+
+                self._drag_slider_vertical(
+                    cx=cx,
+                    sy=y_actual,
+                    ty=corr_ty,
+                    timing=timing,
+                    hold_ms=max(down_dwell_ms, 32.0),
+                    release_ms=release_ms,
+                )
+                final_y = corr_ty
+
+        return (cx, final_y)
+
+    def _drag_pick_control(
+        self,
+        start_x: int,
+        start_y: int,
+        end_x: int,
+        end_y: int,
+        move_settle_ms: float,
+        down_dwell_ms: float,
+        after_up_ms: float,
+        steps: int = 3,
+    ) -> None:
+        """Click-and-micro-drag helper so Roblox sliders/HSV pickers fire InputBegan + InputChanged."""
+        self._move_tracked(start_x, start_y)
+        self.backend.sleep_ms(max(move_settle_ms, 10.0))
+        if self._stop_event.is_set():
+            return
+        self._press_down()
+        try:
+            self.backend.sleep_ms(max(down_dwell_ms, 22.0))
+            for s in range(1, max(1, steps) + 1):
+                if self._stop_event.is_set():
+                    break
+                t = s / float(max(1, steps))
+                nx = int(round(start_x + (end_x - start_x) * t))
+                ny = int(round(start_y + (end_y - start_y) * t))
+                self._move_tracked(nx, ny)
+                self.backend.sleep_ms(4.0)
+            self.backend.sleep_ms(16.0)
+        finally:
+            self._release_up(after_up_ms)
+
+    def _apply_hsv_pick(
+        self,
+        color_rgb: tuple[int, int, int],
+        profile: WhiteboardProfile,
+        timing: TimingProfile,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+        release_ms: float,
+        val_drag_px: int,
+        val_dwell_ms: float,
+        hsv_drag_px: int,
+        hsv_dwell_ms: float,
+        val_steps: int,
+        hsv_steps: int,
+    ) -> None:
+        """Apply Value-bar vertical drag FIRST, then HSV-square micro-drag SECOND."""
+        r, g, b = color_rgb
+        _, sat, _ = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+        hsv_pt, val_pt = self._rgb_to_hsv_ui_points(
+            color_rgb, profile, scr_x, scr_y, scr_w, scr_h
+        )
+        hx0, hy0, hx1, hy1 = profile.hsv_square.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
+        vx0, vy0, vx1, vy1 = profile.value_bar.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
+
+        # 1. Value bar FIRST via vertical drag (Podiums Value bar needs a drag to reliably
+        #    leave #000000 and set brightness cleanly).
+        vy_lo = min(vy0, vy1) + 2
+        vy_hi = max(vy0, vy1) - 2
+        if vy_lo > vy_hi:
+            vy_lo, vy_hi = min(vy0, vy1), max(vy0, vy1)
+        val_y = max(vy_lo, min(vy_hi, val_pt[1]))
+        drag_dy = val_drag_px if (val_y + val_drag_px <= vy_hi) else -val_drag_px
+        start_vy = max(vy_lo, min(vy_hi, val_y + drag_dy))
+        self._drag_pick_control(
+            val_pt[0],
+            start_vy,
+            val_pt[0],
+            val_y,
+            move_settle_ms=timing.move_settle_ms,
+            down_dwell_ms=val_dwell_ms,
+            after_up_ms=max(32.0, release_ms),
+            steps=val_steps,
+        )
+        if self._stop_event.is_set():
+            return
+
+        # 2. HSV square SECOND via micro-drag to lock exact (Hue, Saturation)
+        hx_lo = min(hx0, hx1) + 2
+        hx_hi = max(hx0, hx1) - 2
+        hy_lo = min(hy0, hy1) + 2
+        hy_hi = max(hy0, hy1) - 2
+        if hx_lo > hx_hi:
+            hx_lo, hx_hi = min(hx0, hx1), max(hx0, hx1)
+        if hy_lo > hy_hi:
+            hy_lo, hy_hi = min(hy0, hy1), max(hy0, hy1)
+
+        if sat < 0.04:
+            # Pure grayscale / near-white: drag cleanly down into bottom-center (hy1 - 2)
+            tx = max(hx_lo, min(hx_hi, int(round((hx0 + hx1) * 0.5))))
+            ty = hy_hi
+            start_hx = tx
+            start_hy = max(hy_lo, min(hy_hi, ty - hsv_drag_px))
+        else:
+            tx = max(hx_lo, min(hx_hi, hsv_pt[0]))
+            ty = max(hy_lo, min(hy_hi, hsv_pt[1]))
+            drag_dx = hsv_drag_px if (tx + hsv_drag_px <= hx_hi) else -hsv_drag_px
+            start_hx = max(hx_lo, min(hx_hi, tx + drag_dx))
+            start_hy = ty
+
+        self._drag_pick_control(
+            start_hx,
+            start_hy,
+            tx,
+            ty,
+            move_settle_ms=timing.move_settle_ms,
+            down_dwell_ms=hsv_dwell_ms,
+            after_up_ms=max(timing.color_change_ms, release_ms),
+            steps=hsv_steps,
+        )
 
     def _switch_color(
         self,
@@ -325,35 +619,67 @@ class DrawingExecutor:
                 hx,
                 hy,
                 move_settle_ms=timing.move_settle_ms,
-                hold_ms=max(16.0, down_dwell_ms),
-                after_up_ms=max(25.0, release_ms),
+                hold_ms=max(18.0, down_dwell_ms),
+                after_up_ms=max(45.0, release_ms),
             )
             if self._stop_event.is_set():
                 return
             r, g, b = color_rgb
             hex_str = f"#{r:02X}{g:02X}{b:02X}" if profile.hex_include_hash else f"{r:02X}{g:02X}{b:02X}"
-            self.backend.paste_text_and_enter(hex_str, settle_ms=15.0)
+            self.backend.paste_text_and_enter(hex_str, settle_ms=20.0)
             self.backend.sleep_ms(max(timing.color_change_ms, release_ms))
         else:
-            hsv_pt, val_pt = self._rgb_to_hsv_ui_points(
-                color_rgb, profile, scr_x, scr_y, scr_w, scr_h
+            self._apply_hsv_pick(
+                color_rgb=color_rgb,
+                profile=profile,
+                timing=timing,
+                scr_x=scr_x,
+                scr_y=scr_y,
+                scr_w=scr_w,
+                scr_h=scr_h,
+                release_ms=release_ms,
+                val_drag_px=8,
+                val_dwell_ms=down_dwell_ms,
+                hsv_drag_px=4,
+                hsv_dwell_ms=down_dwell_ms,
+                val_steps=4,
+                hsv_steps=2,
             )
-            self._safe_click(
-                hsv_pt[0],
-                hsv_pt[1],
-                move_settle_ms=timing.move_settle_ms,
-                hold_ms=max(16.0, down_dwell_ms),
-                after_up_ms=max(25.0, release_ms),
-            )
-            if self._stop_event.is_set():
-                return
-            self._safe_click(
-                val_pt[0],
-                val_pt[1],
-                move_settle_ms=timing.move_settle_ms,
-                hold_ms=max(16.0, down_dwell_ms),
-                after_up_ms=max(timing.color_change_ms, release_ms),
-            )
+
+            if profile.verify_live_feedback and self._screen_sampler is not None:
+                r, g, b = color_rgb
+                for attempt in range(3):
+                    if self._stop_event.is_set():
+                        break
+                    actual_rgb = self._read_color_swatch_rgb(profile, scr_x, scr_y, scr_w, scr_h)
+                    if actual_rgb is None:
+                        break
+                    dist = math.sqrt(
+                        (actual_rgb[0] - r) ** 2
+                        + (actual_rgb[1] - g) ** 2
+                        + (actual_rgb[2] - b) ** 2
+                    )
+                    stuck_black = max(actual_rgb) < 15 and max(color_rgb) > 45
+                    if (dist <= 48.0 and not stuck_black) or attempt == 2:
+                        break
+
+                    # Auto-retry with wider Value-bar drag (14px, 30ms dwell) + HSV micro-drag (6px, 28ms dwell)
+                    self._apply_hsv_pick(
+                        color_rgb=color_rgb,
+                        profile=profile,
+                        timing=timing,
+                        scr_x=scr_x,
+                        scr_y=scr_y,
+                        scr_w=scr_w,
+                        scr_h=scr_h,
+                        release_ms=release_ms,
+                        val_drag_px=14,
+                        val_dwell_ms=max(down_dwell_ms, 30.0),
+                        hsv_drag_px=6,
+                        hsv_dwell_ms=max(down_dwell_ms, 28.0),
+                        val_steps=6,
+                        hsv_steps=4,
+                    )
 
     # ------------------------------------------------------------------
     # Progress, pause, and failsafe helpers
@@ -472,9 +798,13 @@ class DrawingExecutor:
                 idx += 1
                 continue
 
-            # Step 1: Move to stroke start and settle
+            # Step 1: Move to stroke start and settle (add extra buffer on long jumps > 100px)
+            long_jump_bonus = 0.0
+            if self._last_cmd_pos is not None:
+                if math.hypot(start_x - self._last_cmd_pos[0], start_y - self._last_cmd_pos[1]) > 100.0:
+                    long_jump_bonus = 8.0
             self._move_tracked(start_x, start_y)
-            self.backend.sleep_ms(timing.move_settle_ms)
+            self.backend.sleep_ms(timing.move_settle_ms + long_jump_bonus)
             if self._stop_event.is_set():
                 return
             if self._paused:
@@ -573,6 +903,11 @@ class DrawingExecutor:
         cx0, cy0, cx1, cy1 = profile.canvas_rect.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
         cw = max(1, cx1 - cx0)
         ch = max(1, cy1 - cy0)
+        if profile.draw_rect is not None and profile.draw_rect.width > 0.02 and profile.draw_rect.height > 0.02:
+            dx0, dy0, dx1, dy1 = profile.draw_rect.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
+            draw_box = (dx0, dy0, max(1, dx1 - dx0), max(1, dy1 - dy0))
+        else:
+            draw_box = (cx0, cy0, cw, ch)
         active_zones = self._active_safe_zones(profile)
 
         est_total_s = max(0.0, float(plan.stats.estimated_seconds))
@@ -641,6 +976,19 @@ class DrawingExecutor:
                 current_color: tuple[int, int, int] | None = None
                 last_slider_xy: tuple[int, int] | None = None
 
+                # Focus wake-up click on safe dark strip above whiteboard (live Win32 only)
+                # so Windows activates the Roblox window before the first real button click.
+                if isinstance(self.backend, Win32InputBackend):
+                    fx_wake = int(round((cx0 + cx1) * 0.5))
+                    fy_wake = max(scr_y + 42, cy0 - max(28, int(round(scr_h * 0.032))))
+                    self._safe_click(
+                        fx_wake,
+                        fy_wake,
+                        move_settle_ms=12.0,
+                        hold_ms=20.0,
+                        after_up_ms=120.0,
+                    )
+
                 self._emit(
                     on_progress,
                     ExecutionProgress(
@@ -658,7 +1006,15 @@ class DrawingExecutor:
                 for idx, stroke in enumerate(plan.strokes):
                     stroke_idx = idx
                     last_color = stroke.color_rgb
-                    last_pass = stroke.pass_name or ("배경 채우기" if stroke.is_bucket_fill else "드로잉")
+                    if stroke.is_bucket_fill:
+                        last_pass = f"채우기 · {stroke.hex_color}"
+                    else:
+                        t_b = profile.slider_fraction_for_diameter(stroke.brush_diameter_frac)
+                        b_num = int(round(
+                            profile.brush_min_value
+                            + t_b * (profile.brush_max_value - profile.brush_min_value)
+                        ))
+                        last_pass = f"브러시 {b_num} · {stroke.hex_color}"
 
                     if self._stop_event.is_set():
                         return self._emit(
@@ -733,6 +1089,10 @@ class DrawingExecutor:
                                 ),
                             )
 
+                    # Skip redundant pure-white bucket fill (Podiums whiteboard starts pure white)
+                    if stroke.is_bucket_fill and min(stroke.color_rgb) >= 250:
+                        continue
+
                     # Pre-validate non-bucket stroke against SafeZones before switching tool/color
                     safe_subpaths: list[list[tuple[int, int]]] = []
                     if not stroke.is_bucket_fill:
@@ -744,6 +1104,7 @@ class DrawingExecutor:
                             ch=ch,
                             step_px=timing.drag_step_px,
                             zones=active_zones,
+                            draw_box=draw_box,
                         )
                         if not safe_subpaths:
                             self._emit(
@@ -772,8 +1133,8 @@ class DrawingExecutor:
                             bx,
                             by,
                             move_settle_ms=timing.move_settle_ms,
-                            hold_ms=down_dwell_ms,
-                            after_up_ms=max(timing.brush_change_ms, release_ms),
+                            hold_ms=max(down_dwell_ms, 22.0),
+                            after_up_ms=max(timing.brush_change_ms, release_ms, 140.0),
                         )
                         current_tool = desired_tool
                         if self._stop_event.is_set():
@@ -979,35 +1340,40 @@ class DrawingExecutor:
         on_progress: Callable[[ExecutionProgress], None] | None = None,
         countdown_s: float = 2.0,
     ) -> ExecutionProgress:
-        """Draw 5 crisp parallel dashes in the safe canvas center to verify clean line breaks."""
-        brush_frac = max(profile.brush_min_diameter_frac, 0.012)
-        diag_color = (24, 24, 28)
-        y_rows = [0.34, 0.42, 0.50, 0.58, 0.66]
+        """Draw 5 vivid multi-color dashes in the safe center to verify color switching + clean breaks."""
+        brush_frac = max(profile.brush_min_diameter_frac, 0.014)
+        diag_specs = [
+            (0.32, (230, 57, 70)),   # Red
+            (0.41, (37, 99, 235)),   # Blue
+            (0.50, (34, 160, 80)),   # Green
+            (0.59, (245, 158, 11)),  # Amber
+            (0.68, (28, 30, 38)),    # Charcoal
+        ]
         strokes = [
             Stroke(
-                points=[(0.32, y), (0.68, y)],
-                color_rgb=diag_color,
+                points=[(0.30, y), (0.70, y)],
+                color_rgb=col,
                 brush_diameter_frac=brush_frac,
                 brush_tier_idx=0,
                 is_bucket_fill=False,
-                pass_name="타이밍 진단",
+                pass_name="색상·타이밍 진단",
             )
-            for y in y_rows
+            for y, col in diag_specs
         ]
         blank = np.full((64, 64, 3), 255, dtype=np.uint8)
         plan = PaintPlan(
             strokes=strokes,
-            palette_rgb=[diag_color],
+            palette_rgb=[c for _, c in diag_specs],
             background_rgb=(255, 255, 255),
             styled_image=blank,
             simulated_canvas=blank,
             stats=RenderStats(
                 stroke_count=len(strokes),
                 point_count=len(strokes) * 2,
-                color_count=1,
-                color_switches=1,
+                color_count=len(diag_specs),
+                color_switches=len(diag_specs),
                 brush_switches=1,
-                estimated_seconds=1.5,
+                estimated_seconds=2.5,
                 ssim_score=1.0,
                 psnr_db=60.0,
                 mean_delta_e=0.0,

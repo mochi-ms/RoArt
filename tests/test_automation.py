@@ -1,4 +1,4 @@
-"""Automated tests for RoArt Win32 automation, 60FPS zero-stray-line invariant, SafeZones, and Podiums auto-detection."""
+"""Automated tests for RoArt Win32 automation, 60FPS zero-stray-line invariant, closed-loop verification, SafeZones, and Podiums auto-detection."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from roart.automation import (
     RecordingMockBackend,
     detect_podiums_layout,
 )
-from roart.models import PaintPlan, RenderStats, Stroke, TIMING_PRESETS, TimingProfile
+from roart.models import NormalizedRect, PaintPlan, RenderStats, Stroke, TIMING_PRESETS
 from roart.profiles import default_podiums_profile
 from tests.mock_whiteboard import MockRobloxPodiumsWhiteboard
 
@@ -52,7 +52,7 @@ def test_zero_stray_lines_and_zero_button_hits_on_60fps_mock_whiteboard() -> Non
     # Deliberately include strokes that cross EVERY Podiums overlay button
     # (Undo/Redo, Red Trash, Brush Slider, Tool Dock) + normal strokes + bucket fill!
     strokes = [
-        Stroke(points=[(0.05, 0.05)], color_rgb=(245, 248, 252), brush_diameter_frac=0.06, is_bucket_fill=True, pass_name="Bucket"),
+        Stroke(points=[(0.05, 0.05)], color_rgb=(240, 244, 248), brush_diameter_frac=0.04, is_bucket_fill=True, pass_name="Bucket"),
         # Crosses Undo/Redo & Red Trash at top
         Stroke(points=[(0.02, 0.05), (0.50, 0.05), (0.95, 0.05)], color_rgb=(220, 40, 40), brush_diameter_frac=0.03, brush_tier_idx=0, pass_name="Coarse"),
         # Crosses Brush Slider on left and Tool Dock on right
@@ -80,7 +80,7 @@ def test_zero_stray_lines_and_zero_button_hits_on_60fps_mock_whiteboard() -> Non
     assert not report.final_mouse_down
 
 
-def test_hsv_color_mode_and_timing_diagnostic() -> None:
+def test_hsv_color_mode_and_multicolor_timing_diagnostic() -> None:
     profile = default_podiums_profile()
     profile.color_mode = "hsv"
     timing = TIMING_PRESETS["turbo"]
@@ -98,6 +98,70 @@ def test_hsv_color_mode_and_timing_diagnostic() -> None:
     assert report.strokes_rendered == 5
 
 
+def test_closed_loop_brush_and_color_auto_retry() -> None:
+    profile = default_podiums_profile()
+    profile.color_mode = "hsv"
+    profile.verify_live_feedback = True
+    timing = TIMING_PRESETS["balanced"]
+    backend = RecordingMockBackend(width=1920, height=1080, realtime=False)
+
+    # First read returns stuck-black swatch & wrong slider fill; second read returns exact match!
+    swatch_calls = {"n": 0}
+    slider_calls = {"n": 0}
+
+    def fake_sampler(bbox: tuple[int, int, int, int]) -> np.ndarray:
+        x0, y0, x1, y1 = bbox
+        w, h = max(1, x1 - x0), max(1, y1 - y0)
+        if h <= 20:
+            # Color swatch crop (10x10)
+            swatch_calls["n"] += 1
+            if swatch_calls["n"] == 1:
+                return np.full((h, w, 3), (3, 3, 3), dtype=np.uint8)  # stuck black -> triggers retry!
+            return np.full((h, w, 3), (225, 55, 65), dtype=np.uint8)  # recovered red!
+        # Vertical brush slider strip
+        slider_calls["n"] += 1
+        strip = np.full((h, w, 3), (20, 20, 20), dtype=np.uint8)
+        fill_frac = 0.05 if slider_calls["n"] == 1 else 0.50
+        fill_rows = int(round(h * fill_frac))
+        if fill_rows > 0:
+            strip[h - fill_rows :, :, :] = 248
+        return strip
+
+    executor = DrawingExecutor(backend=backend, screen_sampler=fake_sampler)
+    plan = _make_plan([
+        Stroke(
+            points=[(0.35, 0.45), (0.65, 0.45)],
+            color_rgb=(225, 55, 65),
+            brush_diameter_frac=0.059,  # ~50% of 0.0065..0.1120
+            brush_tier_idx=0,
+        )
+    ])
+    res = executor.execute(plan, profile, timing, countdown_s=0.0)
+    assert res.state == "finished"
+    assert swatch_calls["n"] == 2  # verified 1 auto-retry on stuck black
+    assert slider_calls["n"] == 2  # verified 1 auto-retry on off-target brush fill
+    assert "브러시" in res.current_pass and "#E13741" in res.current_pass
+
+
+def test_custom_draw_rect_keeps_all_strokes_inside_user_box() -> None:
+    profile = default_podiums_profile()
+    profile.draw_rect = NormalizedRect(0.30, 0.35, 0.46, 0.65)
+    timing = TIMING_PRESETS["balanced"]
+    backend = RecordingMockBackend(width=1920, height=1080, realtime=False)
+    executor = DrawingExecutor(backend=backend)
+
+    plan = _make_plan([
+        Stroke(points=[(0.0, 0.0), (1.0, 1.0)], color_rgb=(40, 120, 220), brush_diameter_frac=0.015)
+    ])
+    res = executor.execute(plan, profile, timing, countdown_s=0.0)
+    assert res.state == "finished"
+    sim = MockRobloxPodiumsWhiteboard(profile, screen_w=1920, screen_h=1080, canvas_res=384, fps=60.0)
+    report = sim.replay(backend.events)
+    assert report.stray_bridge_count == 0
+    assert report.button_violations == []
+    assert report.strokes_rendered == 1
+
+
 def test_podiums_auto_detect_on_real_screenshot() -> None:
     sample = Path(
         r"C:\Users\zhd75\.gemini\antigravity\brain\54330de5-5388-409c-8f96-4c5e92bbacfe\.user_uploaded\media_1795873422397_3bcee559.png"
@@ -112,8 +176,10 @@ def test_podiums_auto_detect_on_real_screenshot() -> None:
     assert abs(prof.canvas_rect.x1 - 0.5381) < 0.015
     assert abs(prof.canvas_rect.y1 - 0.7700) < 0.015
     assert prof.hsv_hue_reversed is True
+    assert prof.color_mode == "hsv"
     assert prof.brush_min_value == 3
     assert prof.brush_max_value == 60
+    assert prof.verify_live_feedback is True
     assert len(prof.safe_zones) == 4
 
 

@@ -389,30 +389,36 @@ class Win32InputBackend(InputBackend):
             self.left_up()
 
     def _send_vk(self, vk: int, key_up: bool = False) -> None:
+        scan = 0
+        if _USER32 is not None:
+            try:
+                scan = int(_USER32.MapVirtualKeyW(int(vk), 0)) & 0xFF
+            except Exception:
+                scan = 0
         flags = KEYEVENTF_KEYUP if key_up else 0
         inp = _INPUT(
             type=INPUT_KEYBOARD,
-            ki=_KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0),
+            ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0),
         )
         self._send_inputs([inp])
 
-    def _tap_vk(self, vk: int, hold_ms: float = 8.0) -> None:
+    def _tap_vk(self, vk: int, hold_ms: float = 18.0) -> None:
         try:
             self._send_vk(vk, key_up=False)
             self.sleep_ms(hold_ms)
         finally:
             self._send_vk(vk, key_up=True)
 
-    def _send_ctrl_combo(self, vk: int, hold_ms: float = 10.0) -> None:
+    def _send_ctrl_combo(self, vk: int, hold_ms: float = 20.0) -> None:
         try:
             self._send_vk(VK_CONTROL, key_up=False)
-            self.sleep_ms(6.0)
+            self.sleep_ms(14.0)
             try:
                 self._send_vk(vk, key_up=False)
                 self.sleep_ms(hold_ms)
             finally:
                 self._send_vk(vk, key_up=True)
-            self.sleep_ms(6.0)
+            self.sleep_ms(14.0)
         finally:
             self._send_vk(VK_CONTROL, key_up=True)
 

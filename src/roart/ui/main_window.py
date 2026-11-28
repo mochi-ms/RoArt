@@ -1,4 +1,4 @@
-"""Main 3-zone studio workstation window for RoArt."""
+"""Main 3-zone studio workstation window for RoArt (간편 모드 + 전문가 설정)."""
 
 from __future__ import annotations
 
@@ -31,7 +31,6 @@ from roart.models import (
     PaintPlan,
     RenderConfig,
     RenderStats,
-    Stroke,
     StyleConfig,
     TIMING_PRESETS,
     TimingProfile,
@@ -40,7 +39,7 @@ from roart.models import (
 from roart.profiles import ProfileStore, default_generic_profile, default_podiums_profile
 from roart.ui.icons import load_app_icon, load_brand_pixmap, svg_icon, svg_pixmap
 from roart.ui.theme import COLORS, make_mono_font, make_ui_font
-from roart.ui.widgets.calibrator_overlay import CalibratorOverlay
+from roart.ui.widgets.calibrator_overlay import CalibrationMode, CalibratorOverlay
 from roart.ui.widgets.canvas_view import CanvasView
 from roart.ui.widgets.controls import (
     PaletteStrip,
@@ -73,7 +72,6 @@ def generate_studio_sample_image(size: int = 512) -> np.ndarray:
     horizon = 0.60
     img = np.zeros((h, w, 3), dtype=np.float32)
 
-    # Sky gradient: twilight slate -> warm coral -> golden amber near horizon
     sky_t = np.clip(ny / horizon, 0.0, 1.0)
     c_top = np.array([24.0, 36.0, 64.0], dtype=np.float32)
     c_mid = np.array([154.0, 74.0, 96.0], dtype=np.float32)
@@ -83,20 +81,16 @@ def generate_studio_sample_image(size: int = 512) -> np.ndarray:
     sky = np.where(sky_t[:, :, None] < 0.5, c_top * (1.0 - lo) + c_mid * lo, c_mid * (1.0 - hi) + c_hor * hi)
     img[:] = sky
 
-    # Sun disc + warm atmospheric halo
     sun_x, sun_y = 0.66, 0.34
     dist = np.sqrt((nx - sun_x) ** 2 + (ny - sun_y) ** 2)
     halo = np.exp(-((dist / 0.22) ** 2))[:, :, None]
     img = np.clip(img + halo * np.array([45.0, 26.0, 8.0], dtype=np.float32), 0, 255)
-    sun_mask = dist < 0.068
-    img[sun_mask] = np.array([254.0, 240.0, 206.0], dtype=np.float32)
+    img[dist < 0.068] = np.array([254.0, 240.0, 206.0], dtype=np.float32)
 
-    # Soft cloud ribbons
     cloud_wave = 0.22 + 0.025 * np.sin(nx * 10.0) + 0.014 * np.cos(nx * 23.0)
     cloud_band = np.exp(-(((ny - cloud_wave) / 0.032) ** 2)) * np.clip(1.0 - np.abs(nx - 0.34) * 2.2, 0.0, 1.0)
     img = img * (1.0 - cloud_band[:, :, None] * 0.55) + np.array([246.0, 198.0, 162.0]) * (cloud_band[:, :, None] * 0.55)
 
-    # Distant alpine ridge with sunlit facet shading
     ridge_far = (
         0.50
         - 0.14 * np.exp(-(((nx - 0.26) / 0.17) ** 2))
@@ -114,7 +108,6 @@ def generate_studio_sample_image(size: int = 512) -> np.ndarray:
     )
     img = np.where(far_mask[:, :, None], far_col, img)
 
-    # Mid mountain massif with crisp snow cap
     ridge_mid = (
         0.58
         - 0.21 * np.exp(-(((nx - 0.35) / 0.15) ** 2))
@@ -133,7 +126,6 @@ def generate_studio_sample_image(size: int = 512) -> np.ndarray:
     img = np.where(mid_mask[:, :, None], mid_col, img)
     img[snow_mask] = np.array([234.0, 224.0, 226.0], dtype=np.float32)
 
-    # Reflective calm lake below horizon
     lake_rows = np.where(ny[:, 0] > horizon)[0]
     for y in lake_rows:
         dy = (y / h) - horizon
@@ -144,7 +136,6 @@ def generate_studio_sample_image(size: int = 512) -> np.ndarray:
         blend = np.clip(0.28 + dy * 0.95, 0.0, 0.72)
         img[y] = ref * (1.0 - blend) + tint * blend
 
-    # Golden sun reflection shimmer on water
     shimmer = (
         (ny > horizon)
         & (np.abs(nx - sun_x) < (0.04 + (ny - horizon) * 0.12))
@@ -152,7 +143,6 @@ def generate_studio_sample_image(size: int = 512) -> np.ndarray:
     )
     img[shimmer] = img[shimmer] * 0.45 + np.array([250.0, 206.0, 128.0]) * 0.55
 
-    # Foreground dark pine banks left & right framing the lake
     bank_l = 0.74 + 0.14 * np.clip((nx - 0.02) / 0.36, 0.0, 1.0) ** 1.4 - 0.025 * np.abs(np.sin(nx * 95.0))
     bank_r = 0.76 + 0.14 * np.clip((0.98 - nx) / 0.34, 0.0, 1.0) ** 1.4 - 0.022 * np.abs(np.cos(nx * 88.0))
     fg_mask = ((nx < 0.40) & (ny >= bank_l)) | ((nx > 0.62) & (ny >= bank_r))
@@ -220,11 +210,13 @@ class _StatusIndicator(QWidget):
         }
         self._dot_color = QColor(palette.get(state, COLORS["text_muted"]))
         self._text.setText(text)
+        self._text.adjustSize()
+        self.updateGeometry()
         self._dot.update()
 
 
 class _InspectorTabBar(QWidget):
-    """Clean 3-tab flat underline switcher for the 304px left studio inspector."""
+    """Clean 2-tab flat underline switcher (간편 모드 | 전문가 설정)."""
 
     current_changed = Signal(int)
 
@@ -236,8 +228,8 @@ class _InspectorTabBar(QWidget):
         self.setFixedHeight(38)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._font_normal = make_ui_font(11, QFont.Weight.Medium)
-        self._font_active = make_ui_font(11, QFont.Weight.DemiBold)
+        self._font_normal = make_ui_font(12, QFont.Weight.Medium)
+        self._font_active = make_ui_font(12, QFont.Weight.DemiBold)
 
     def current_index(self) -> int:
         return self._current
@@ -273,7 +265,6 @@ class _InspectorTabBar(QWidget):
         w, h = float(self.width()), float(self.height())
         p.fillRect(self.rect(), QColor(COLORS["bg_panel"]))
 
-        # Bottom 1px hairline border
         p.setPen(QPen(QColor(COLORS["border"]), 1.0))
         p.drawLine(0, int(h) - 1, int(w), int(h) - 1)
 
@@ -288,7 +279,7 @@ class _InspectorTabBar(QWidget):
                 p.setFont(self._font_active)
                 p.setPen(QColor(COLORS["text_primary"]))
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
-                p.fillRect(QRectF(idx * tab_w + 10.0, h - 2.0, tab_w - 20.0, 2.0), QColor(COLORS["accent"]))
+                p.fillRect(QRectF(idx * tab_w + 18.0, h - 2.0, tab_w - 36.0, 2.0), QColor(COLORS["accent"]))
             else:
                 p.setFont(self._font_normal)
                 col = "#C4CBD8" if idx == self._hover else COLORS["text_secondary"]
@@ -340,43 +331,18 @@ class _RenderWorker(QThread):
                 timing=self._timing,
             )
         except ImportError:
-            # Graceful fallback while engine is unavailable (e.g., isolated UI preview)
             res = self._render_cfg.canvas_res
-            try:
-                from roart.engine.styles import apply_style  # type: ignore
-
-                styled = apply_style(self._image_rgb, self._style_cfg, res)
-            except Exception:
-                pil = Image.fromarray(self._image_rgb).resize((res, res), Image.Resampling.LANCZOS)
-                styled = np.ascontiguousarray(np.array(pil, dtype=np.uint8))
-
-            # Quantize simple preview palette so PaletteStrip displays real colors
+            pil = Image.fromarray(self._image_rgb).resize((res, res), Image.Resampling.LANCZOS)
+            styled = np.ascontiguousarray(np.array(pil, dtype=np.uint8))
             quant = Image.fromarray(styled).quantize(colors=min(32, self._render_cfg.num_colors))
             pal_raw = quant.getpalette() or []
-            palette: list[tuple[int, int, int]] = []
-            for i in range(0, min(len(pal_raw), 3 * 24), 3):
-                palette.append((int(pal_raw[i]), int(pal_raw[i + 1]), int(pal_raw[i + 2])))
+            palette = [
+                (int(pal_raw[i]), int(pal_raw[i + 1]), int(pal_raw[i + 2]))
+                for i in range(0, min(len(pal_raw), 3 * 24), 3)
+            ]
             bg = palette[0] if palette else (255, 255, 255)
-            stats = RenderStats(
-                stroke_count=0,
-                point_count=0,
-                color_count=len(palette),
-                color_switches=0,
-                brush_switches=0,
-                estimated_seconds=0.0,
-                ssim_score=1.0,
-                psnr_db=40.0,
-                mean_delta_e=0.0,
-            )
-            return PaintPlan(
-                strokes=[],
-                palette_rgb=palette,
-                background_rgb=bg,
-                styled_image=styled,
-                simulated_canvas=styled.copy(),
-                stats=stats,
-                canvas_res=res,
-            )
+            stats = RenderStats(0, 0, len(palette), 0, 0, 0.0, 1.0, 40.0, 0.0)
+            return PaintPlan([], palette, bg, styled, styled.copy(), stats, res)
 
 
 class _ExecutionWorker(QThread):
@@ -458,7 +424,7 @@ class _ExecutionWorker(QThread):
 
 
 class MainWindow(QMainWindow):
-    """RoArt 3-zone desktop creative studio workstation."""
+    """RoArt 3-zone desktop studio workstation with Easy Mode + Expert Settings."""
 
     _hotkey_pause_sig = Signal()
     _hotkey_stop_sig = Signal()
@@ -470,15 +436,21 @@ class MainWindow(QMainWindow):
         self.resize(1240, 800)
         self.setMinimumSize(1020, 680)
 
-        # Persistent profiles & active configurations
+        # Persistent profiles & active configurations (v3 defaults)
         self._store = ProfileStore()
         self._profiles, self._active_profile_name, self._timing = self._store.load_all()
-        self._style_cfg = StyleConfig()
+        prof = self.active_profile()
+
+        self._style_cfg = StyleConfig()  # fit_mode="contain", style_mode="original"
         self._render_cfg = RenderConfig.from_preset(
             "balanced",
-            engine_mode="painterly",
-            min_brush_frac=self.active_profile().brush_min_diameter_frac,
+            engine_mode="precision_rle",
+            min_brush_frac=prof.brush_min_diameter_frac,
         )
+        self._render_cfg.use_bucket_bg = prof.use_bucket_bg
+        self._render_cfg.respect_safe_zones = prof.use_safe_zones
+        if prof.draw_rect is not None:
+            self._render_cfg.safe_inset_frame = False
 
         self._source_image: np.ndarray | None = None
         self._source_name: str = ""
@@ -499,6 +471,7 @@ class MainWindow(QMainWindow):
         self._mini_hud.pause_toggled.connect(self._toggle_execution_pause)
         self._mini_hud.stop_requested.connect(self._stop_execution)
         self._calibrator: CalibratorOverlay | None = None
+        self._pending_cal_mode: CalibrationMode = "quick_area"
 
         self._hotkey_pause_sig.connect(self._toggle_execution_pause)
         self._hotkey_stop_sig.connect(self._stop_execution)
@@ -525,7 +498,7 @@ class MainWindow(QMainWindow):
         # Zone 1: Compact 44px Header Bar
         root.addWidget(self._build_top_bar())
 
-        # Zone 2: Left 304px Inspector + Dominant Center Viewport
+        # Zone 2: Left 304px 2-Tab Inspector + Dominant Center Viewport
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
@@ -552,7 +525,7 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(14, 0, 14, 0)
         row.setSpacing(8)
 
-        # Crisp 20x20 custom RoArt app mark + wordmark
+        # Custom 20x20 brand mark + RoArt wordmark
         mark = QLabel(bar)
         mark.setFixedSize(20, 20)
         mark.setPixmap(load_brand_pixmap(20))
@@ -566,8 +539,8 @@ class MainWindow(QMainWindow):
         row.addWidget(self._make_vdivider(bar, 18))
 
         self._combo_profile = _StudioComboBox(bar)
-        self._combo_profile.setMinimumWidth(192)
-        self._combo_profile.setMaximumWidth(234)
+        self._combo_profile.setMinimumWidth(180)
+        self._combo_profile.setMaximumWidth(216)
         self._combo_profile.currentTextChanged.connect(self._on_profile_selected)
         row.addWidget(self._combo_profile)
 
@@ -580,13 +553,22 @@ class MainWindow(QMainWindow):
         self._btn_detect.clicked.connect(self._run_auto_detect)
         row.addWidget(self._btn_detect)
 
-        self._btn_calibrate = QPushButton("수동 지정", bar)
+        self._btn_quick_area = QPushButton("영역 드래그", bar)
+        self._btn_quick_area.setProperty("variant", "subtle")
+        self._btn_quick_area.setIcon(svg_icon("fit", "#C9CFD9", 14))
+        self._btn_quick_area.setIconSize(QSize(14, 14))
+        self._btn_quick_area.setToolTip("1단계 빠른 설정: 그림 그릴 흰색 빈 공간만 드래그")
+        self._btn_quick_area.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_quick_area.clicked.connect(lambda: self._open_calibrator("quick_area"))
+        row.addWidget(self._btn_quick_area)
+
+        self._btn_calibrate = QPushButton("버튼 매핑", bar)
         self._btn_calibrate.setProperty("variant", "subtle")
         self._btn_calibrate.setIcon(svg_icon("crosshair", "#C9CFD9", 14))
         self._btn_calibrate.setIconSize(QSize(14, 14))
-        self._btn_calibrate.setToolTip("전체 화면 확대경 오버레이로 7단계 정밀 좌표 보정")
+        self._btn_calibrate.setToolTip("6단계 정밀 설정: 그릴 영역·HSV·명도 바·슬라이더·연필 위치 직접 지정")
         self._btn_calibrate.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_calibrate.clicked.connect(self._open_calibrator)
+        self._btn_calibrate.clicked.connect(lambda: self._open_calibrator("full"))
         row.addWidget(self._btn_calibrate)
 
         row.addStretch(1)
@@ -624,16 +606,12 @@ class MainWindow(QMainWindow):
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
 
-        self._tab_bar = _InspectorTabBar(
-            ["이미지 · 스타일", "드로잉 엔진", "타겟 · 타이밍"],
-            parent=panel,
-        )
+        self._tab_bar = _InspectorTabBar(["간편 모드", "전문가 설정"], parent=panel)
         col.addWidget(self._tab_bar)
 
         self._stack = QStackedWidget(panel)
-        self._stack.addWidget(self._wrap_scroll(self._build_tab_style()))
-        self._stack.addWidget(self._wrap_scroll(self._build_tab_engine()))
-        self._stack.addWidget(self._wrap_scroll(self._build_tab_target()))
+        self._stack.addWidget(self._wrap_scroll(self._build_tab_easy()))
+        self._stack.addWidget(self._wrap_scroll(self._build_tab_expert()))
         col.addWidget(self._stack, 1)
 
         self._tab_bar.current_changed.connect(self._stack.setCurrentIndex)
@@ -650,13 +628,17 @@ class MainWindow(QMainWindow):
         scroll.setWidget(content)
         return scroll
 
-    def _build_tab_style(self) -> QWidget:
+    # ------------------------------------------------------------------
+    # Tab 1: 간편 모드 (Easy Mode)
+    # ------------------------------------------------------------------
+    def _build_tab_easy(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        lay.setContentsMargins(14, 4, 14, 16)
-        lay.setSpacing(6)
+        lay.setContentsMargins(14, 4, 14, 14)
+        lay.setSpacing(7)
 
-        lay.addWidget(SectionHeader("소스 이미지", page))
+        # 1. 사진 선택
+        lay.addWidget(SectionHeader("1. 사진 선택", page))
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
@@ -692,16 +674,149 @@ class MainWindow(QMainWindow):
         fb_row.addWidget(self._file_lbl)
         lay.addWidget(file_box)
 
-        lay.addWidget(SectionHeader("캔버스 맞춤", page))
-        self._seg_fit = SegmentedControl(
-            [("cover", "채우기"), ("contain", "맞춤"), ("stretch", "늘리기")],
+        self._seg_fit_easy = SegmentedControl(
+            [("contain", "맞춤"), ("cover", "채우기")],
             parent=page,
         )
-        self._seg_fit.changed.connect(self._on_style_param_changed)
-        lay.addWidget(self._seg_fit)
+        self._seg_fit_easy.changed.connect(self._on_easy_fit_changed)
+        lay.addWidget(self._seg_fit_easy)
 
-        lay.addWidget(SectionHeader("아트 스타일", page))
-        self._seg_style = SegmentedControl(
+        self._seg_style_easy = SegmentedControl(
+            [("original", "원본"), ("anime", "애니"), ("oil", "유화"), ("sketch", "스케치")],
+            parent=page,
+        )
+        self._seg_style_easy.changed.connect(self._on_easy_style_changed)
+        lay.addWidget(self._seg_style_easy)
+
+        # 2. 화질 · 속도
+        lay.addWidget(SectionHeader("2. 화질 · 속도", page))
+
+        self._seg_quality_easy = SegmentedControl(
+            [("fast", "빠름"), ("balanced", "추천 고퀄"), ("ultra", "초고퀄")],
+            parent=page,
+        )
+        self._seg_quality_easy.changed.connect(self._on_quality_preset_changed)
+        lay.addWidget(self._seg_quality_easy)
+
+        self._seg_engine_easy = SegmentedControl(
+            [
+                ("precision_rle", "정밀 고화질"),
+                ("painterly", "회화"),
+                ("vector_anime", "애니선화"),
+                ("fast_sketch", "스케치"),
+            ],
+            parent=page,
+        )
+        self._seg_engine_easy.changed.connect(self._on_easy_engine_changed)
+        lay.addWidget(self._seg_engine_easy)
+
+        # 3. 안전 · 그릴 영역
+        lay.addWidget(SectionHeader("3. 안전 · 그릴 영역", page))
+
+        self._tog_safe_inset = ToggleRow(
+            "버튼 안 닿게 안쪽 자동 배치",
+            checked=True,
+            subtitle="상단 버튼·슬라이더·도구바를 피해 안쪽에 맞춤",
+            parent=page,
+        )
+        self._tog_safe_inset.toggled.connect(self._on_safe_inset_toggled)
+        lay.addWidget(self._tog_safe_inset)
+
+        self._tog_live_feedback = ToggleRow(
+            "실시간 색상·브러시 자동 보정",
+            checked=True,
+            subtitle="화면 픽셀을 확인해 색상과 굵기 오차를 보정",
+            parent=page,
+        )
+        self._tog_live_feedback.toggled.connect(self._on_live_feedback_toggled)
+        lay.addWidget(self._tog_live_feedback)
+
+        # Custom draw_rect active status strip (shown only when profile.draw_rect is set)
+        self._draw_rect_bar = QFrame(page)
+        self._draw_rect_bar.setObjectName("DrawRectBar")
+        self._draw_rect_bar.setStyleSheet(
+            """
+            QFrame#DrawRectBar {
+                background-color: #131F18;
+                border: 1px solid #244733;
+                border-radius: 5px;
+            }
+            """
+        )
+        dr_row = QHBoxLayout(self._draw_rect_bar)
+        dr_row.setContentsMargins(9, 4, 5, 4)
+        dr_row.setSpacing(6)
+
+        dr_icon = QLabel(self._draw_rect_bar)
+        dr_icon.setPixmap(svg_pixmap("check", "#22C55E", 13))
+        dr_row.addWidget(dr_icon)
+
+        dr_lbl = QLabel("사용자 지정 영역 적용 중", self._draw_rect_bar)
+        dr_lbl.setFont(make_ui_font(11, QFont.Weight.Medium))
+        dr_lbl.setStyleSheet("color: #86EFAC;")
+        dr_lbl.setMinimumWidth(0)
+        dr_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        dr_row.addWidget(dr_lbl, 1)
+
+        btn_clear_rect = QPushButton("초기화", self._draw_rect_bar)
+        btn_clear_rect.setProperty("variant", "ghost")
+        btn_clear_rect.setFixedHeight(22)
+        btn_clear_rect.setStyleSheet(
+            "QPushButton { color: #A7F3D0; font-size: 11px; padding: 0 6px; min-height: 22px; }"
+            "QPushButton:hover { background-color: #1B3325; border-color: #2E5C42; color: #ECFDF5; }"
+        )
+        btn_clear_rect.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_clear_rect.clicked.connect(self._clear_custom_draw_rect)
+        dr_row.addWidget(btn_clear_rect)
+        lay.addWidget(self._draw_rect_bar)
+
+        # Clean 1-line recessed guide card
+        guide_box = QFrame(page)
+        guide_box.setObjectName("InfoBox")
+        gb_lay = QVBoxLayout(guide_box)
+        gb_lay.setContentsMargins(9, 7, 9, 7)
+        guide_lbl = QLabel(
+            "Roblox 창을 최대화한 상태에서 '자동 감지' 또는 '영역 드래그'를 권장합니다.",
+            guide_box,
+        )
+        guide_lbl.setFont(make_ui_font(10))
+        guide_lbl.setStyleSheet(f"color: {COLORS['text_secondary']};")
+        guide_lbl.setWordWrap(True)
+        guide_lbl.setMinimumWidth(0)
+        guide_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        gb_lay.addWidget(guide_lbl)
+        lay.addWidget(guide_box)
+
+        div = QFrame(page)
+        div.setObjectName("HDivider")
+        lay.addSpacing(2)
+        lay.addWidget(div)
+        self._palette_strip = PaletteStrip(page)
+        lay.addWidget(self._palette_strip)
+
+        lay.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------------
+    # Tab 2: 전문가 설정 (Expert Settings)
+    # ------------------------------------------------------------------
+    def _build_tab_expert(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(14, 4, 14, 18)
+        lay.setSpacing(6)
+
+        # Section A: 색감 미세 보정
+        lay.addWidget(SectionHeader("색감 미세 보정", page))
+
+        self._seg_fit_exp = SegmentedControl(
+            [("contain", "맞춤"), ("cover", "채우기"), ("stretch", "늘리기")],
+            parent=page,
+        )
+        self._seg_fit_exp.changed.connect(self._on_expert_fit_changed)
+        lay.addWidget(self._seg_fit_exp)
+
+        self._seg_style_exp = SegmentedControl(
             [
                 ("original", "원본"),
                 ("anime", "애니"),
@@ -711,16 +826,14 @@ class MainWindow(QMainWindow):
             ],
             parent=page,
         )
-        self._seg_style.changed.connect(self._on_style_param_changed)
-        lay.addWidget(self._seg_style)
+        self._seg_style_exp.changed.connect(self._on_expert_style_changed)
+        lay.addWidget(self._seg_style_exp)
 
-        lay.addWidget(SectionHeader("색감 · 디테일 보정", page))
-
-        self._sl_strength = StudioSlider("스타일 강도", 0, 100, 65, step=5, suffix="%", parent=page)
+        self._sl_strength = StudioSlider("스타일 강도", 0, 100, 60, step=5, suffix="%", parent=page)
         self._sl_brightness = StudioSlider("밝기", -40, 40, 0, step=1, suffix="", parent=page)
         self._sl_contrast = StudioSlider("대비", 0.60, 1.60, 1.04, step=0.02, decimals=2, parent=page)
-        self._sl_saturation = StudioSlider("채도", 0.00, 2.00, 1.08, step=0.02, decimals=2, parent=page)
-        self._sl_sharpness = StudioSlider("선명도", 0, 100, 20, step=5, suffix="%", parent=page)
+        self._sl_saturation = StudioSlider("채도", 0.00, 2.00, 1.06, step=0.02, decimals=2, parent=page)
+        self._sl_sharpness = StudioSlider("선명도", 0, 100, 25, step=5, suffix="%", parent=page)
         self._sl_lineart = StudioSlider("윤곽선 비중", 0, 100, 35, step=5, suffix="%", parent=page)
 
         for sl in (
@@ -731,7 +844,7 @@ class MainWindow(QMainWindow):
             self._sl_sharpness,
             self._sl_lineart,
         ):
-            sl.value_changed.connect(self._on_style_param_changed)
+            sl.value_changed.connect(self._on_style_slider_changed)
             lay.addWidget(sl)
 
         reset_row = QHBoxLayout()
@@ -745,70 +858,28 @@ class MainWindow(QMainWindow):
         reset_row.addWidget(btn_reset_style)
         lay.addLayout(reset_row)
 
-        lay.addStretch(1)
-        return page
-
-    def _build_tab_engine(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(14, 4, 14, 16)
-        lay.setSpacing(6)
-
-        lay.addWidget(SectionHeader("합성 엔진", page))
-        self._seg_engine = SegmentedControl(
-            [
-                ("painterly", "페인터"),
-                ("vector_anime", "벡터애니"),
-                ("precision_rle", "정밀RLE"),
-                ("fast_sketch", "스케치"),
-            ],
-            parent=page,
-        )
-        self._seg_engine.changed.connect(self._on_engine_param_changed)
-        lay.addWidget(self._seg_engine)
-
-        lay.addWidget(SectionHeader("품질 프리셋", page))
-        self._seg_quality = SegmentedControl(
-            [
-                ("fast", "초고속"),
-                ("balanced", "밸런스"),
-                ("high", "고퀄"),
-                ("ultra", "울트라"),
-            ],
-            parent=page,
-        )
-        self._seg_quality.changed.connect(self._on_quality_preset_changed)
-        lay.addWidget(self._seg_quality)
-
-        lay.addWidget(SectionHeader("획 생성 파라미터", page))
+        # Section B: 엔진 고급
+        lay.addWidget(SectionHeader("엔진 고급", page))
 
         self._sl_colors = StudioSlider("팔레트 색상 수", 16, 140, 64, step=2, suffix="색", parent=page)
         self._sl_max_strokes = StudioSlider("최대 획 수", 400, 6000, 2400, step=100, suffix="획", parent=page)
-        self._sl_detail_thr = StudioSlider("디테일 임계값", 2.0, 18.0, 6.5, step=0.5, decimals=1, parent=page)
+        self._sl_detail_thr = StudioSlider("디테일 임계값", 2.0, 18.0, 6.0, step=0.5, decimals=1, parent=page)
         self._sl_edge_boost = StudioSlider("엣지 집중도", 0.50, 3.00, 1.65, step=0.05, decimals=2, suffix="x", parent=page)
 
         for sl in (self._sl_colors, self._sl_max_strokes, self._sl_detail_thr, self._sl_edge_boost):
             sl.value_changed.connect(self._on_engine_param_changed)
             lay.addWidget(sl)
 
-        lay.addWidget(SectionHeader("안전 · 패스 옵션", page))
-
         self._tog_bucket = ToggleRow(
             "페인트통 배경 채우기",
-            checked=True,
+            checked=False,
             subtitle="배경 대표색을 페인트통으로 우선 채움",
             parent=page,
         )
         self._tog_safe = ToggleRow(
-            "안전영역 회피 (휴지통 보호)",
+            "안전영역 회피",
             checked=True,
             subtitle="상단 버튼·슬라이더·도구바 영역 클릭 차단",
-            parent=page,
-        )
-        self._tog_safe_inset = ToggleRow(
-            "안전 영역 안쪽 완전 배치",
-            checked=False,
-            subtitle="버튼 간섭 없이 그림 전체를 안쪽에 맞춤",
             parent=page,
         )
         self._tog_lineart_pass = ToggleRow(
@@ -817,44 +888,26 @@ class MainWindow(QMainWindow):
             subtitle="주요 경계선에 정밀 마무리 선 추가",
             parent=page,
         )
-
-        for tog in (self._tog_bucket, self._tog_safe, self._tog_safe_inset, self._tog_lineart_pass):
+        for tog in (self._tog_bucket, self._tog_safe, self._tog_lineart_pass):
             tog.toggled.connect(self._on_engine_param_changed)
             lay.addWidget(tog)
 
-        div = QFrame(page)
-        div.setObjectName("HDivider")
-        lay.addSpacing(4)
-        lay.addWidget(div)
-        self._palette_strip = PaletteStrip(page)
-        lay.addWidget(self._palette_strip)
+        # Section C: 타이밍 · 프로필
+        lay.addWidget(SectionHeader("타이밍 · 프로필", page))
 
-        lay.addStretch(1)
-        return page
-
-    def _build_tab_target(self) -> QWidget:
-        page = QWidget()
-        lay = QVBoxLayout(page)
-        lay.setContentsMargins(14, 4, 14, 16)
-        lay.setSpacing(6)
-
-        lay.addWidget(SectionHeader("입력 속도 프리셋", page))
         self._seg_timing = SegmentedControl(
-            [("turbo", "터보"), ("balanced", "60fps 밸런스"), ("safe", "초안전")],
+            [("turbo", "터보"), ("balanced", "60fps"), ("safe", "초안전")],
             parent=page,
         )
         self._seg_timing.changed.connect(self._on_timing_preset_changed)
         lay.addWidget(self._seg_timing)
 
-        lay.addWidget(SectionHeader("색상 입력 방식", page))
         self._seg_color_mode = SegmentedControl(
-            [("hex", "헥스 입력"), ("hsv", "HSV 클릭")],
+            [("hsv", "HSV 클릭 (Podiums 권장)"), ("hex", "헥스 (일반 보드)")],
             parent=page,
         )
         self._seg_color_mode.changed.connect(self._on_target_param_changed)
         lay.addWidget(self._seg_color_mode)
-
-        lay.addWidget(SectionHeader("프레임 동기화 타이밍", page))
 
         self._sl_after_up = StudioSlider(
             "MouseUp 대기",
@@ -901,6 +954,13 @@ class MainWindow(QMainWindow):
         self._lbl_prof_canvas.setMinimumWidth(0)
         self._lbl_prof_canvas.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         sb_lay.addWidget(self._lbl_prof_canvas)
+
+        self._lbl_prof_draw_rect = QLabel("", summary_box)
+        self._lbl_prof_draw_rect.setFont(make_mono_font(10))
+        self._lbl_prof_draw_rect.setStyleSheet("color: #86EFAC;")
+        self._lbl_prof_draw_rect.setMinimumWidth(0)
+        self._lbl_prof_draw_rect.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        sb_lay.addWidget(self._lbl_prof_draw_rect)
 
         self._lbl_prof_zones = QLabel("", summary_box)
         self._lbl_prof_zones.setFont(make_mono_font(10))
@@ -976,7 +1036,6 @@ class MainWindow(QMainWindow):
     def _sync_all_controls_from_state(self) -> None:
         self._syncing_controls = True
         try:
-            # Profiles combo
             self._combo_profile.blockSignals(True)
             self._combo_profile.clear()
             for name in self._profiles:
@@ -984,9 +1043,26 @@ class MainWindow(QMainWindow):
             self._combo_profile.setCurrentText(self._active_profile_name)
             self._combo_profile.blockSignals(False)
 
-            # Tab 1: Style
-            self._seg_fit.set_value(self._style_cfg.fit_mode)
-            self._seg_style.set_value(self._style_cfg.style_mode)
+            prof = self.active_profile()
+
+            # Easy tab
+            if self._style_cfg.fit_mode in ("contain", "cover"):
+                self._seg_fit_easy.set_value(self._style_cfg.fit_mode)
+            if self._style_cfg.style_mode in ("original", "anime", "oil", "sketch"):
+                self._seg_style_easy.set_value(self._style_cfg.style_mode)
+
+            easy_q = self._render_cfg.quality_preset
+            if easy_q == "high":
+                easy_q = "balanced"
+            self._seg_quality_easy.set_value(easy_q)
+            self._seg_engine_easy.set_value(self._render_cfg.engine_mode)
+            self._tog_safe_inset.set_checked(self._render_cfg.safe_inset_frame)
+            self._tog_live_feedback.set_checked(prof.verify_live_feedback)
+            self._draw_rect_bar.setVisible(prof.draw_rect is not None)
+
+            # Expert tab: style
+            self._seg_fit_exp.set_value(self._style_cfg.fit_mode)
+            self._seg_style_exp.set_value(self._style_cfg.style_mode)
             self._sl_strength.set_value(self._style_cfg.strength * 100.0)
             self._sl_brightness.set_value(self._style_cfg.brightness * 100.0)
             self._sl_contrast.set_value(self._style_cfg.contrast)
@@ -994,30 +1070,29 @@ class MainWindow(QMainWindow):
             self._sl_sharpness.set_value(self._style_cfg.sharpness * 100.0)
             self._sl_lineart.set_value(self._style_cfg.lineart_weight * 100.0)
 
-            # Tab 2: Engine
-            self._seg_engine.set_value(self._render_cfg.engine_mode)
-            self._seg_quality.set_value(self._render_cfg.quality_preset)
+            # Expert tab: engine
             self._sl_colors.set_value(self._render_cfg.num_colors)
             self._sl_max_strokes.set_value(self._render_cfg.max_strokes)
             self._sl_detail_thr.set_value(self._render_cfg.detail_error_threshold)
             self._sl_edge_boost.set_value(self._render_cfg.edge_boost)
             self._tog_bucket.set_checked(self._render_cfg.use_bucket_bg)
             self._tog_safe.set_checked(self._render_cfg.respect_safe_zones)
-            self._tog_safe_inset.set_checked(self._render_cfg.safe_inset_frame)
             self._tog_lineart_pass.set_checked(self._render_cfg.add_lineart_pass)
 
-            # Tab 3: Target & Timing
-            prof = self.active_profile()
+            # Expert tab: timing & profile
             self._seg_color_mode.set_value(prof.color_mode)
-            preset_key = self._match_timing_preset(self._timing)
-            self._seg_timing.set_value(preset_key)
+            self._seg_timing.set_value(self._match_timing_preset(self._timing))
             self._sl_after_up.set_value(self._timing.after_up_ms)
             self._sl_down_dwell.set_value(self._timing.down_dwell_ms)
             self._sl_drag_step.set_value(self._timing.drag_step_px)
             self._sl_color_ms.set_value(self._timing.color_change_ms)
             self._sl_min_brush.set_value(prof.brush_min_diameter_frac * 100.0)
 
-            self._canvas.set_safe_zones(prof.safe_zones, inset_frame=self._render_cfg.safe_inset_frame)
+            self._canvas.set_safe_zones(
+                prof.safe_zones,
+                inset_frame=self._render_cfg.safe_inset_frame,
+                custom_draw_area=(prof.draw_rect is not None),
+            )
         finally:
             self._syncing_controls = False
 
@@ -1033,16 +1108,27 @@ class MainWindow(QMainWindow):
     def _refresh_profile_summary(self) -> None:
         prof = self.active_profile()
         r = prof.canvas_rect
-        self._lbl_prof_canvas.setText(
-            f"캔버스    {r.x0:.3f}, {r.y0:.3f} - {r.x1:.3f}, {r.y1:.3f}"
-        )
+        self._lbl_prof_canvas.setText(f"캔버스    {r.x0:.3f}, {r.y0:.3f} - {r.x1:.3f}, {r.y1:.3f}")
+        if prof.draw_rect is not None:
+            dr = prof.draw_rect
+            self._lbl_prof_draw_rect.setText(f"지정영역  {dr.x0:.3f}, {dr.y0:.3f} - {dr.x1:.3f}, {dr.y1:.3f}")
+            self._lbl_prof_draw_rect.setVisible(True)
+        else:
+            self._lbl_prof_draw_rect.setVisible(False)
         enabled_zones = sum(1 for z in prof.safe_zones if z.enabled)
-        self._lbl_prof_zones.setText(f"안전영역  {enabled_zones} / {len(prof.safe_zones)} 활성")
+        self._lbl_prof_zones.setText(
+            f"안전영역  {enabled_zones} / {len(prof.safe_zones)} 활성  ·  {prof.color_mode.upper()}"
+        )
         self._lbl_prof_brush.setText(
             f"브러시    {prof.brush_min_diameter_frac * 100:.2f}% - "
             f"{prof.brush_max_diameter_frac * 100:.2f}% ({prof.brush_min_value}-{prof.brush_max_value})"
         )
-        self._canvas.set_safe_zones(prof.safe_zones, inset_frame=self._render_cfg.safe_inset_frame)
+        self._draw_rect_bar.setVisible(prof.draw_rect is not None)
+        self._canvas.set_safe_zones(
+            prof.safe_zones,
+            inset_frame=self._render_cfg.safe_inset_frame,
+            custom_draw_area=(prof.draw_rect is not None),
+        )
 
     def _update_action_states(self) -> None:
         running = self._exec_worker is not None and self._exec_worker.isRunning()
@@ -1050,6 +1136,7 @@ class MainWindow(QMainWindow):
         self._btn_start.setEnabled((not running) and has_plan)
         self._btn_test.setEnabled(not running)
         self._btn_detect.setEnabled(not running)
+        self._btn_quick_area.setEnabled(not running)
         self._btn_calibrate.setEnabled(not running)
 
     def _update_telemetry(self) -> None:
@@ -1062,7 +1149,8 @@ class MainWindow(QMainWindow):
             from roart.engine import estimate_draw_time  # type: ignore
 
             prof = self.active_profile()
-            canvas_px = max(320, int(round(prof.canvas_rect.width * (prof.monitor_width or 1920))))
+            rect_ref = prof.draw_rect if prof.draw_rect is not None else prof.canvas_rect
+            canvas_px = max(320, int(round(rect_ref.width * (prof.monitor_width or 1920))))
             est_sec, _, _ = estimate_draw_time(self._plan.strokes, self._timing, canvas_px=canvas_px)
         except Exception:
             pass
@@ -1112,13 +1200,39 @@ class MainWindow(QMainWindow):
         self._schedule_render(immediate=True)
 
     # ------------------------------------------------------------------
-    # Parameter Callbacks
+    # Parameter Callbacks (Synchronized between Easy & Expert tabs)
     # ------------------------------------------------------------------
-    def _on_style_param_changed(self, *_args: Any) -> None:
+    def _on_easy_fit_changed(self, fit: str) -> None:
         if self._syncing_controls:
             return
-        self._style_cfg.fit_mode = self._seg_fit.value()  # type: ignore[assignment]
-        self._style_cfg.style_mode = self._seg_style.value()  # type: ignore[assignment]
+        self._style_cfg.fit_mode = fit  # type: ignore[assignment]
+        self._sync_all_controls_from_state()
+        self._schedule_render()
+
+    def _on_expert_fit_changed(self, fit: str) -> None:
+        if self._syncing_controls:
+            return
+        self._style_cfg.fit_mode = fit  # type: ignore[assignment]
+        self._sync_all_controls_from_state()
+        self._schedule_render()
+
+    def _on_easy_style_changed(self, style: str) -> None:
+        if self._syncing_controls:
+            return
+        self._style_cfg.style_mode = style  # type: ignore[assignment]
+        self._sync_all_controls_from_state()
+        self._schedule_render()
+
+    def _on_expert_style_changed(self, style: str) -> None:
+        if self._syncing_controls:
+            return
+        self._style_cfg.style_mode = style  # type: ignore[assignment]
+        self._sync_all_controls_from_state()
+        self._schedule_render()
+
+    def _on_style_slider_changed(self, *_args: Any) -> None:
+        if self._syncing_controls:
+            return
         self._style_cfg.strength = self._sl_strength.value() / 100.0
         self._style_cfg.brightness = self._sl_brightness.value() / 100.0
         self._style_cfg.contrast = self._sl_contrast.value()
@@ -1149,23 +1263,49 @@ class MainWindow(QMainWindow):
         self._sync_all_controls_from_state()
         self._schedule_render()
 
+    def _on_easy_engine_changed(self, engine: str) -> None:
+        if self._syncing_controls:
+            return
+        self._render_cfg.engine_mode = engine  # type: ignore[assignment]
+        self._schedule_render()
+
+    def _on_safe_inset_toggled(self, checked: bool) -> None:
+        if self._syncing_controls:
+            return
+        self._render_cfg.safe_inset_frame = bool(checked)
+        self._refresh_profile_summary()
+        self._schedule_render()
+
+    def _on_live_feedback_toggled(self, checked: bool) -> None:
+        if self._syncing_controls:
+            return
+        self.active_profile().verify_live_feedback = bool(checked)
+
+    def _clear_custom_draw_rect(self) -> None:
+        prof = self.active_profile()
+        prof.draw_rect = None
+        self._render_cfg.safe_inset_frame = True
+        self._sync_all_controls_from_state()
+        self._refresh_profile_summary()
+        self._save_profiles_quietly()
+        self._status_ind.set_status("ready", "기본 영역 복원됨")
+        self._schedule_render()
+
     def _on_engine_param_changed(self, *_args: Any) -> None:
         if self._syncing_controls:
             return
-        self._render_cfg.engine_mode = self._seg_engine.value()  # type: ignore[assignment]
         self._render_cfg.num_colors = int(round(self._sl_colors.value()))
         self._render_cfg.max_strokes = int(round(self._sl_max_strokes.value()))
         self._render_cfg.detail_error_threshold = float(self._sl_detail_thr.value())
         self._render_cfg.edge_boost = float(self._sl_edge_boost.value())
         self._render_cfg.use_bucket_bg = self._tog_bucket.is_checked()
         self._render_cfg.respect_safe_zones = self._tog_safe.is_checked()
-        self._render_cfg.safe_inset_frame = self._tog_safe_inset.is_checked()
         self._render_cfg.add_lineart_pass = self._tog_lineart_pass.is_checked()
 
         prof = self.active_profile()
         prof.use_bucket_bg = self._render_cfg.use_bucket_bg
         prof.use_safe_zones = self._render_cfg.respect_safe_zones
-        self._canvas.set_safe_zones(prof.safe_zones, inset_frame=self._render_cfg.safe_inset_frame)
+        self._refresh_profile_summary()
         self._schedule_render()
 
     def _on_timing_preset_changed(self, key: str) -> None:
@@ -1190,6 +1330,7 @@ class MainWindow(QMainWindow):
         if self._syncing_controls:
             return
         self.active_profile().color_mode = self._seg_color_mode.value()  # type: ignore[assignment]
+        self._refresh_profile_summary()
 
     def _on_min_brush_changed(self, val_pct: float) -> None:
         if self._syncing_controls:
@@ -1206,7 +1347,7 @@ class MainWindow(QMainWindow):
         self._schedule_render()
 
     # ------------------------------------------------------------------
-    # Profiles, Auto-Detect & Calibration
+    # Profiles, Auto-Detect & Dual-Mode Calibration
     # ------------------------------------------------------------------
     def _on_profile_selected(self, name: str) -> None:
         if self._syncing_controls or not name or name not in self._profiles:
@@ -1215,6 +1356,7 @@ class MainWindow(QMainWindow):
         prof = self.active_profile()
         self._render_cfg.use_bucket_bg = prof.use_bucket_bg
         self._render_cfg.respect_safe_zones = prof.use_safe_zones
+        self._render_cfg.safe_inset_frame = prof.draw_rect is None
         rebuilt = RenderConfig.from_preset(
             self._render_cfg.quality_preset,
             engine_mode=self._render_cfg.engine_mode,
@@ -1224,6 +1366,12 @@ class MainWindow(QMainWindow):
         self._sync_all_controls_from_state()
         self._refresh_profile_summary()
         self._schedule_render()
+
+    def _save_profiles_quietly(self) -> None:
+        try:
+            self._store.save_all(self._profiles, self._active_profile_name, self._timing)
+        except Exception:
+            pass
 
     def _save_profiles(self) -> None:
         try:
@@ -1240,8 +1388,12 @@ class MainWindow(QMainWindow):
         fresh.name = self._active_profile_name
         self._profiles[self._active_profile_name] = fresh
         self._timing = deepcopy(TIMING_PRESETS["balanced"])
+        self._render_cfg.use_bucket_bg = fresh.use_bucket_bg
+        self._render_cfg.respect_safe_zones = fresh.use_safe_zones
+        self._render_cfg.safe_inset_frame = True
         self._sync_all_controls_from_state()
         self._refresh_profile_summary()
+        self._save_profiles_quietly()
         self._status_ind.set_status("ready", "기본값 복원됨")
         self._schedule_render()
 
@@ -1250,7 +1402,6 @@ class MainWindow(QMainWindow):
         try:
             from roart.automation import capture_screen_rgb, detect_podiums_layout  # type: ignore
 
-            # Hide briefly so RoArt doesn't cover Roblox Podiums whiteboard
             self.hide()
             QTimer.singleShot(260, lambda: self._finish_auto_detect(capture_screen_rgb, detect_podiums_layout))
         except Exception as exc:
@@ -1276,18 +1427,21 @@ class MainWindow(QMainWindow):
                 self,
                 "화이트보드 미감지",
                 "화면에서 Roblox Podiums 화이트보드를 찾지 못했습니다.\n"
-                "화이트보드가 보이는 상태에서 다시 시도하거나 '수동 지정'을 사용하세요.",
+                "화이트보드가 보이는 상태에서 다시 시도하거나 '영역 드래그'를 사용하세요.",
             )
             return
 
         self._profiles[detected.name] = detected
         self._active_profile_name = detected.name
+        self._render_cfg.safe_inset_frame = detected.draw_rect is None
         self._sync_all_controls_from_state()
         self._refresh_profile_summary()
+        self._save_profiles_quietly()
         self._status_ind.set_status("ready", "자동 감지 완료")
         self._schedule_render()
 
-    def _open_calibrator(self) -> None:
+    def _open_calibrator(self, mode: CalibrationMode = "quick_area") -> None:
+        self._pending_cal_mode = mode
         self.hide()
         QTimer.singleShot(240, self._launch_calibrator_overlay)
 
@@ -1303,6 +1457,7 @@ class MainWindow(QMainWindow):
         self._calibrator = CalibratorOverlay(
             base_profile=self.active_profile(),
             screenshot_rgb=shot,
+            mode=self._pending_cal_mode,
         )
         self._calibrator.calibration_completed.connect(self._on_calibration_completed)
         self._calibrator.calibration_cancelled.connect(self._on_calibration_cancelled)
@@ -1310,14 +1465,22 @@ class MainWindow(QMainWindow):
         self._calibrator.activateWindow()
 
     def _on_calibration_completed(self, profile: WhiteboardProfile) -> None:
+        mode = self._calibrator.mode if self._calibrator is not None else self._pending_cal_mode
         self._calibrator = None
+
         self._profiles[profile.name] = profile
         self._active_profile_name = profile.name
+
+        # When user drags exact draw_rect, disable safe_inset_frame so artwork fills 100% without double-shrinking
+        if profile.draw_rect is not None:
+            self._render_cfg.safe_inset_frame = False
+
         self._sync_all_controls_from_state()
         self._refresh_profile_summary()
+        self._save_profiles_quietly()
         self.show()
         self.activateWindow()
-        self._status_ind.set_status("ready", "수동 보정 완료")
+        self._status_ind.set_status("ready", "영역 지정 완료" if mode == "quick_area" else "버튼 매핑 완료")
         self._schedule_render()
 
     def _on_calibration_cancelled(self) -> None:
@@ -1363,7 +1526,7 @@ class MainWindow(QMainWindow):
 
     def _on_plan_ready(self, job_id: int, plan: PaintPlan) -> None:
         if job_id != self._render_job_id:
-            return  # Stale job superseded by newer edit
+            return
         self._plan = plan
         self._canvas.set_busy(False)
         self._canvas.set_plan(plan)
@@ -1404,11 +1567,12 @@ class MainWindow(QMainWindow):
         total = 5 if diagnostic_only else len(self._plan.strokes if self._plan else [])
         self._mini_hud.update_progress(
             {
-                "completed_strokes": 0,
+                "stroke_index": 0,
                 "total_strokes": total,
-                "pass_name": "테스트 획" if diagnostic_only else "준비 중",
-                "eta_seconds": 0.0,
-                "is_paused": False,
+                "current_pass": "테스트 획" if diagnostic_only else "준비 중",
+                "remaining_s": 0.0,
+                "state": "countdown",
+                "message": "시작 대기",
             }
         )
         self._mini_hud.show()

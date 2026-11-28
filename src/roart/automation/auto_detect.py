@@ -404,6 +404,55 @@ def _detect_hex_input_px(
     return fallback
 
 
+def _detect_color_swatch_px(
+    rgb: np.ndarray,
+    hsv_rect_px: tuple[int, int, int, int],
+) -> tuple[float, float]:
+    """Detect center of the bottom-left rounded color preview swatch below the HSV square."""
+    h_img, w_img = rgb.shape[:2]
+    hx0, _, hx1, hy1 = hsv_rect_px
+    hw = max(1, hx1 - hx0)
+    hh = max(1, hy1 - hsv_rect_px[1])
+    fallback = (hx0 + 0.16 * hw, hy1 + 0.24 * hh)
+
+    # Search under the left portion of the HSV square (before the adjacent eyedropper icon)
+    rx0 = max(0, hx0)
+    rx1 = min(w_img, hx0 + int(0.30 * hw))
+    ry0 = min(h_img, hy1 + max(2, int(0.05 * hh)))
+    ry1 = min(h_img, hy1 + max(12, int(0.42 * hh)))
+    if rx1 - rx0 < 10 or ry1 - ry0 < 10:
+        return fallback
+
+    roi = rgb[ry0:ry1, rx0:rx1]
+    gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY)
+
+    # The swatch box always has a bright gray rounded-square border (gray > 42)
+    # enclosing an interior of any color (black, white, or vivid).
+    border_mask = (gray > 42).astype(np.uint8)
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(border_mask, connectivity=8)
+
+    best_center: tuple[float, float] | None = None
+    best_area = 0
+    for idx in range(1, num_labels):
+        lx = int(stats[idx, cv2.CC_STAT_LEFT])
+        ly = int(stats[idx, cv2.CC_STAT_TOP])
+        w = int(stats[idx, cv2.CC_STAT_WIDTH])
+        h = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        if w <= 0 or h <= 0:
+            continue
+        aspect = w / float(h)
+        if not (0.75 <= aspect <= 1.35):
+            continue
+        if not (0.14 * hw <= w <= 0.30 * hw and 0.14 * hh <= h <= 0.34 * hh):
+            continue
+        bbox_area = w * h
+        if bbox_area > best_area:
+            best_area = bbox_area
+            best_center = (rx0 + lx + w * 0.5, ry0 + ly + h * 0.5)
+
+    return best_center if best_center is not None else fallback
+
+
 def _detect_layer_add_btn_px(
     rgb: np.ndarray, cx1: int, cy0: int, hsv_y0: int, cw: int, ch: int
 ) -> tuple[float, float] | None:
@@ -502,6 +551,7 @@ def detect_podiums_layout(screenshot_rgb: np.ndarray) -> WhiteboardProfile | Non
         )
 
     hex_px = _detect_hex_input_px(rgb, hsv_px, val_px)
+    swatch_px = _detect_color_swatch_px(rgb, hsv_px)
 
     layer_px = _detect_layer_add_btn_px(rgb, cx1, cy0, hsv_px[1], cw, ch)
     if layer_px is None:
@@ -536,9 +586,11 @@ def detect_podiums_layout(screenshot_rgb: np.ndarray) -> WhiteboardProfile | Non
         hsv_square=norm_rect(hsv_px),
         hsv_hue_reversed=hsv_hue_reversed,
         value_bar=norm_rect(val_px),
+        color_preview_swatch=norm_pt(swatch_px),
         layer_add_btn=norm_pt(layer_px),
-        color_mode="hex",
+        color_mode="hsv",
         hex_include_hash=True,
-        use_bucket_bg=True,
+        use_bucket_bg=False,
         use_safe_zones=True,
+        verify_live_feedback=True,
     )

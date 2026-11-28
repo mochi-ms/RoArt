@@ -1,4 +1,4 @@
-"""Full-screen guided 7-step whiteboard calibration overlay with 4x pixel magnifier loupe."""
+"""Full-screen dual-mode guided whiteboard calibration overlay with 4x pixel magnifier loupe."""
 
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ from roart.ui.icons import svg_icon
 from roart.ui.theme import COLORS, make_mono_font, make_ui_font
 from roart.ui.widgets.canvas_view import rgb_array_to_qimage
 
+CalibrationMode = Literal["quick_area", "full"]
+
 
 @dataclass(frozen=True)
 class _CalibrationStep:
@@ -34,21 +36,69 @@ class _CalibrationStep:
     kind: Literal["rect", "point"]
     title: str
     hint: str
+    min_w: float = 0.01
+    min_h: float = 0.01
 
 
-_STEPS: list[_CalibrationStep] = [
-    _CalibrationStep("canvas_rect", "rect", "캔버스 영역 드래그", "화이트보드 그림판 좌상단에서 우하단까지 드래그"),
-    _CalibrationStep("hex_input", "point", "헥스 입력창 클릭", "색상 코드 (#FFFFFF) 입력창 중앙 클릭"),
-    _CalibrationStep("slider_top", "point", "브러시 슬라이더 최상단 클릭", "브러시 크기 최대(60) 상단 지점 클릭"),
-    _CalibrationStep("slider_bottom", "point", "브러시 슬라이더 최하단 클릭", "브러시 크기 최소(3) 하단 지점 클릭"),
-    _CalibrationStep("pencil_btn", "point", "연필 아이콘 클릭", "도구 모음의 연필(브러시) 아이콘 클릭"),
-    _CalibrationStep("bucket_btn", "point", "페인트통 아이콘 클릭", "도구 모음의 채우기(페인트통) 아이콘 클릭"),
-    _CalibrationStep("hsv_square", "rect", "HSV 색상 사각형 드래그", "색상 선택 사각형 좌상단에서 우하단까지 드래그"),
+_QUICK_AREA_STEPS: list[_CalibrationStep] = [
+    _CalibrationStep(
+        "draw_rect",
+        "rect",
+        "그림 그릴 빈 공간 드래그",
+        "실행취소·휴지통·슬라이더·도구바를 피해 흰색 빈 영역만 드래그하세요",
+        min_w=0.02,
+        min_h=0.02,
+    ),
+]
+
+_FULL_STEPS: list[_CalibrationStep] = [
+    _CalibrationStep(
+        "draw_rect",
+        "rect",
+        "그림 그릴 빈 공간 드래그",
+        "버튼들을 제외한 흰색 빈 공간만 드래그하세요",
+        min_w=0.02,
+        min_h=0.02,
+    ),
+    _CalibrationStep(
+        "hsv_square",
+        "rect",
+        "HSV 색상 사각형 드래그",
+        "오른쪽 아래 무지개 색상 사각형 좌상단에서 우하단으로 드래그",
+        min_w=0.01,
+        min_h=0.01,
+    ),
+    _CalibrationStep(
+        "value_bar",
+        "rect",
+        "명도 바 드래그",
+        "무지개 옆 세로 명도 바(흰~검) 좌상단에서 우하단으로 드래그",
+        min_w=0.003,
+        min_h=0.015,
+    ),
+    _CalibrationStep(
+        "slider_top",
+        "point",
+        "브러시 최상단 (60) 클릭",
+        "왼쪽 브러시 슬라이더 맨 위(60) 클릭",
+    ),
+    _CalibrationStep(
+        "slider_bottom",
+        "point",
+        "브러시 최하단 (3) 클릭",
+        "왼쪽 브러시 슬라이더 맨 아래(3) 클릭",
+    ),
+    _CalibrationStep(
+        "pencil_btn",
+        "point",
+        "연필 아이콘 클릭",
+        "오른쪽 도구바의 연필 아이콘 중앙 클릭",
+    ),
 ]
 
 
 class CalibratorOverlay(QWidget):
-    """Frameless full-screen calibration overlay with crosshair guides and 4x pixel loupe."""
+    """Frameless full-screen calibration overlay supporting quick_area (1-step) and full (6-step) modes."""
 
     calibration_completed = Signal(object)  # WhiteboardProfile
     calibration_cancelled = Signal()
@@ -57,6 +107,7 @@ class CalibratorOverlay(QWidget):
         self,
         base_profile: WhiteboardProfile | None = None,
         screenshot_rgb: np.ndarray | None = None,
+        mode: CalibrationMode = "full",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -69,6 +120,10 @@ class CalibratorOverlay(QWidget):
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.CrossCursor)
 
+        self._mode: CalibrationMode = mode
+        self._steps: list[_CalibrationStep] = (
+            list(_QUICK_AREA_STEPS) if mode == "quick_area" else list(_FULL_STEPS)
+        )
         self._profile = deepcopy(base_profile) if base_profile is not None else default_podiums_profile()
         self._step_idx: int = 0
         self._captured_rects: dict[str, NormalizedRect] = {}
@@ -86,6 +141,10 @@ class CalibratorOverlay(QWidget):
         self._init_screen_backdrop(screenshot_rgb)
         self._build_instruction_pill()
         self._sync_step_ui()
+
+    @property
+    def mode(self) -> CalibrationMode:
+        return self._mode
 
     def _init_screen_backdrop(self, screenshot_rgb: np.ndarray | None) -> None:
         screen = QGuiApplication.primaryScreen()
@@ -127,7 +186,7 @@ class CalibratorOverlay(QWidget):
         row.setContentsMargins(12, 6, 8, 6)
         row.setSpacing(10)
 
-        self._badge_lbl = QLabel("1/7", self._pill)
+        self._badge_lbl = QLabel("1/1", self._pill)
         self._badge_lbl.setFont(make_mono_font(11, QFont.Weight.DemiBold))
         self._badge_lbl.setStyleSheet(
             f"background-color: {COLORS['accent_muted']}; color: #93C5FD; "
@@ -157,6 +216,7 @@ class CalibratorOverlay(QWidget):
         self._btn_skip.setIconSize(QSize(13, 13))
         self._btn_skip.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_skip.clicked.connect(self.skip_step)
+        self._btn_skip.setVisible(self._mode != "quick_area")
         row.addWidget(self._btn_skip)
 
         self._btn_cancel = QPushButton("취소 (ESC)", self._pill)
@@ -181,11 +241,14 @@ class CalibratorOverlay(QWidget):
         self._position_pill()
 
     def _current_step(self) -> _CalibrationStep:
-        return _STEPS[min(self._step_idx, len(_STEPS) - 1)]
+        return self._steps[min(self._step_idx, len(self._steps) - 1)]
 
     def _sync_step_ui(self) -> None:
         step = self._current_step()
-        self._badge_lbl.setText(f"{self._step_idx + 1}/{len(_STEPS)}")
+        if self._mode == "quick_area":
+            self._badge_lbl.setText("영역 지정")
+        else:
+            self._badge_lbl.setText(f"{self._step_idx + 1}/{len(self._steps)}")
         self._title_lbl.setText(step.title)
         self._hint_lbl.setText(step.hint)
         self._position_pill()
@@ -197,6 +260,8 @@ class CalibratorOverlay(QWidget):
         return (max(0.0, min(1.0, pt.x() / w)), max(0.0, min(1.0, pt.y() / h)))
 
     def skip_step(self) -> None:
+        if self._mode == "quick_area":
+            return
         self._drag_start = None
         self._drag_end = None
         self._advance()
@@ -207,44 +272,56 @@ class CalibratorOverlay(QWidget):
 
     def _advance(self) -> None:
         self._step_idx += 1
-        if self._step_idx >= len(_STEPS):
+        if self._step_idx >= len(self._steps):
             self._finish()
             return
         self._sync_step_ui()
 
     def _finish(self) -> None:
         prof = deepcopy(self._profile)
-        prof.monitor_left = self._screen_geo.x()
-        prof.monitor_top = self._screen_geo.y()
-        prof.monitor_width = self._screen_geo.width()
-        prof.monitor_height = self._screen_geo.height()
 
-        if "canvas_rect" in self._captured_rects:
-            prof.canvas_rect = self._captured_rects["canvas_rect"]
-        if "hex_input" in self._captured_points:
-            prof.hex_input = self._captured_points["hex_input"]
-        if "slider_top" in self._captured_points:
-            prof.slider_top = self._captured_points["slider_top"]
-        if "slider_bottom" in self._captured_points:
-            prof.slider_bottom = self._captured_points["slider_bottom"]
-        if "pencil_btn" in self._captured_points:
-            prof.pencil_btn = self._captured_points["pencil_btn"]
-        if "bucket_btn" in self._captured_points:
-            prof.bucket_btn = self._captured_points["bucket_btn"]
-        if "hsv_square" in self._captured_rects:
-            hsv = self._captured_rects["hsv_square"]
-            prof.hsv_square = hsv
-            gap = max(0.004, hsv.width * 0.065)
-            bar_w = max(0.010, hsv.width * 0.16)
-            prof.value_bar = NormalizedRect(
-                min(0.99, hsv.x1 + gap),
-                hsv.y0,
-                min(0.998, hsv.x1 + gap + bar_w),
-                hsv.y1,
+        # CRITICAL DPI FIX: NEVER store Qt logical screen size (e.g. 2048 at 125% scaling).
+        # Keeping monitor_* at 0 guarantees Win32 SendInput always maps against physical pixels.
+        prof.monitor_left = 0
+        prof.monitor_top = 0
+        prof.monitor_width = 0
+        prof.monitor_height = 0
+
+        if "draw_rect" in self._captured_rects:
+            prof.draw_rect = self._captured_rects["draw_rect"]
+
+        if self._mode == "full":
+            if "hsv_square" in self._captured_rects:
+                hsv = self._captured_rects["hsv_square"]
+                prof.hsv_square = hsv
+                if "value_bar" not in self._captured_rects:
+                    gap = max(0.004, hsv.width * 0.065)
+                    bar_w = max(0.010, hsv.width * 0.14)
+                    prof.value_bar = NormalizedRect(
+                        min(0.99, hsv.x1 + gap),
+                        hsv.y0,
+                        min(0.998, hsv.x1 + gap + bar_w),
+                        hsv.y1,
+                    )
+            if "value_bar" in self._captured_rects:
+                prof.value_bar = self._captured_rects["value_bar"]
+            if "slider_top" in self._captured_points:
+                prof.slider_top = self._captured_points["slider_top"]
+            if "slider_bottom" in self._captured_points:
+                prof.slider_bottom = self._captured_points["slider_bottom"]
+            if "pencil_btn" in self._captured_points:
+                prof.pencil_btn = self._captured_points["pencil_btn"]
+
+            # Derive Podiums live color preview swatch below left side of hsv_square & enforce HSV mode
+            hsv_ref = prof.hsv_square
+            prof.color_preview_swatch = NormalizedPoint(
+                max(0.0, min(0.995, hsv_ref.x0 + 0.16 * hsv_ref.width)),
+                min(0.99, hsv_ref.y1 + 0.24 * hsv_ref.height),
             )
+            prof.color_mode = "hsv"
 
-        if "Custom" not in prof.name and "사용자" not in prof.name:
-            prof.name = f"{prof.name} (보정됨)"
+            if "(보정됨)" not in prof.name and "Custom" not in prof.name and "사용자" not in prof.name:
+                prof.name = f"{prof.name} (보정됨)"
 
         self.calibration_completed.emit(prof)
         self.close()
@@ -253,7 +330,7 @@ class CalibratorOverlay(QWidget):
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
             self.cancel()
-        elif event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Tab):
+        elif event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Tab) and self._mode != "quick_area":
             self.skip_step()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
@@ -294,7 +371,7 @@ class CalibratorOverlay(QWidget):
         ry0, ry1 = min(y0, y1), max(y0, y1)
         self._drag_start = None
         self._drag_end = None
-        if (rx1 - rx0) >= 0.01 and (ry1 - ry0) >= 0.01:
+        if (rx1 - rx0) >= step.min_w and (ry1 - ry0) >= step.min_h:
             self._captured_rects[step.key] = NormalizedRect(rx0, ry0, rx1, ry1)
             self._advance()
         else:
@@ -330,7 +407,7 @@ class CalibratorOverlay(QWidget):
             p.setPen(QColor("#86EFAC"))
             p.drawText(QPointF(rr.left() + 6, rr.top() + 14), key)
 
-        for idx, step in enumerate(_STEPS):
+        for idx, step in enumerate(self._steps):
             pt = self._captured_points.get(step.key)
             if pt is not None:
                 px, py = pt.x * w, pt.y * h
@@ -392,7 +469,7 @@ class CalibratorOverlay(QWidget):
             iw, ih = self._bg_image.width(), self._bg_image.height()
             sx = int(round(cx * iw / max(1, self.width())))
             sy = int(round(cy * ih / max(1, self.height())))
-            sample_span = loupe_size // 4  # 34 source pixels -> 4x zoom
+            sample_span = loupe_size // 4
             half = sample_span // 2
             src = QRect(
                 max(0, min(iw - sample_span, sx - half)),

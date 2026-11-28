@@ -214,6 +214,7 @@ class CanvasView(QWidget):
         self._simulated_display_img: QImage | None = None
         self._safe_zones: list[SafeZone] = []
         self._safe_inset_frame: bool = False
+        self._custom_draw_area: bool = False
 
         self._mode: ViewMode = "compare"
         self._show_safe_zones: bool = True
@@ -504,9 +505,15 @@ class CanvasView(QWidget):
         self._busy_phase = (self._busy_phase + 0.032) % 1.0
         self.update()
 
-    def set_safe_zones(self, zones: list[SafeZone], inset_frame: bool = False) -> None:
+    def set_safe_zones(
+        self,
+        zones: list[SafeZone],
+        inset_frame: bool = False,
+        custom_draw_area: bool = False,
+    ) -> None:
         self._safe_zones = list(zones)
         self._safe_inset_frame = bool(inset_frame)
+        self._custom_draw_area = bool(custom_draw_area)
         self.update()
 
     def set_show_safe_zones(self, show: bool) -> None:
@@ -860,8 +867,8 @@ class CanvasView(QWidget):
                 p.drawImage(art, sim)
                 p.restore()
 
-        # Safe zone overlay (Podiums button exclusions)
-        if self._show_safe_zones and self._safe_zones:
+        # Safe zone overlay (Podiums button exclusions or custom user-dragged area)
+        if self._show_safe_zones and (self._safe_zones or self._custom_draw_area):
             self._paint_safe_zones(p, art)
 
         # Compare wipe divider + minimal labels
@@ -879,6 +886,24 @@ class CanvasView(QWidget):
 
         label_font = make_mono_font(9, QFont.Weight.Medium)
         p.setFont(label_font)
+
+        if self._custom_draw_area:
+            inner = art.adjusted(2.0, 2.0, -2.0, -2.0)
+            p.setPen(QPen(QColor(34, 197, 94, 210), 1.2, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(inner)
+            text = "사용자 지정 영역 (100%)"
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(text) + 10
+            th = fm.height() + 4
+            badge = QRectF(art.left() + 6.0, art.top() + 6.0, float(tw), float(th))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(14, 24, 18, 215))
+            p.drawRoundedRect(badge, 3.0, 3.0)
+            p.setPen(QColor("#86EFAC"))
+            p.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
+            p.restore()
+            return
 
         # Optional inner safe-inset rectangle indicator (matches engine's exact obstacle-free square)
         if self._safe_inset_frame:

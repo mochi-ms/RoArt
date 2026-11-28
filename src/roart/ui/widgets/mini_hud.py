@@ -1,14 +1,13 @@
-"""Ultra-compact frameless always-on-top dark progress pill shown during drawing."""
+"""Ultra-compact frameless always-on-top dark progress pill with explicit F7/F8 keycap controls."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from roart.ui.icons import svg_icon
 from roart.ui.theme import COLORS, make_mono_font, make_ui_font
 
 
@@ -73,8 +72,117 @@ class _FlatProgressBar(QWidget):
         p.end()
 
 
+class _KeycapButton(QPushButton):
+    """Flat studio hotkey button showing a crisp monospace keycap badge + Korean action label."""
+
+    def __init__(
+        self,
+        keycap: str,
+        label: str,
+        tone: str = "neutral",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._keycap = keycap
+        self._label = label
+        self._tone = tone  # "neutral" | "amber" | "danger"
+        self._hovered = False
+        self._pressed = False
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(30)
+        self._font_key = make_mono_font(10, QFont.Weight.DemiBold)
+        self._font_lbl = make_ui_font(11, QFont.Weight.DemiBold)
+        self.setText(f"{keycap} {label}")
+
+    def set_appearance(self, keycap: str, label: str, tone: str) -> None:
+        changed = (keycap != self._keycap) or (label != self._label) or (tone != self._tone)
+        self._keycap = keycap
+        self._label = label
+        self._tone = tone
+        self.setText(f"{keycap} {label}")
+        if changed:
+            self.update()
+
+    def enterEvent(self, event) -> None:  # type: ignore[override]
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event) -> None:  # type: ignore[override]
+        self._hovered = False
+        self._pressed = False
+        self.update()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._pressed = False
+        self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self._tone == "danger":
+            bg = "#3E1B21" if self._pressed else ("#351A1F" if self._hovered else "#281619")
+            border = "#EF4444" if self._hovered else "#63262E"
+            key_bg = "#1D1013"
+            key_border = "#7B303A"
+            key_fg = "#FCA5A5"
+            lbl_fg = "#FCA5A5"
+        elif self._tone == "amber":
+            bg = "#3D2C12" if self._pressed else ("#332511" if self._hovered else "#261C0E")
+            border = "#F59E0B" if self._hovered else "#785116"
+            key_bg = "#1A140A"
+            key_border = "#8C5E18"
+            key_fg = "#FCD34D"
+            lbl_fg = "#FDE68A"
+        else:
+            bg = "#282D38" if self._pressed else ("#232730" if self._hovered else "#1B1E25")
+            border = "#3E4554" if self._hovered else "#2D323E"
+            key_bg = "#111317"
+            key_border = "#343946"
+            key_fg = "#C9CFD9"
+            lbl_fg = "#E4E7EE"
+
+        outer = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        p.setPen(QPen(QColor(border), 1.0))
+        p.setBrush(QColor(bg))
+        p.drawRoundedRect(outer, 5.5, 5.5)
+
+        # Optically center [keycap badge + gap + action label] inside the button
+        p.setFont(self._font_lbl)
+        lbl_w = float(p.fontMetrics().horizontalAdvance(self._label))
+        key_w = 24.0
+        key_h = 18.0
+        gap = 5.0
+        content_w = key_w + gap + lbl_w
+        key_x = max(5.0, (self.width() - content_w) * 0.5)
+        key_y = (self.height() - key_h) * 0.5
+        key_rect = QRectF(key_x, key_y, key_w, key_h)
+        p.setPen(QPen(QColor(key_border), 1.0))
+        p.setBrush(QColor(key_bg))
+        p.drawRoundedRect(key_rect, 3.5, 3.5)
+
+        p.setFont(self._font_key)
+        p.setPen(QColor(key_fg))
+        p.drawText(key_rect, Qt.AlignmentFlag.AlignCenter, self._keycap)
+
+        lbl_rect = QRectF(key_x + key_w + gap, 0.0, lbl_w + 4.0, float(self.height()))
+        p.setFont(self._font_lbl)
+        p.setPen(QColor(lbl_fg))
+        p.drawText(lbl_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._label)
+
+        p.end()
+
+
 class MiniHUD(QWidget):
-    """Compact 360x54px frameless always-on-top drawing progress pill."""
+    """Compact 446x56px frameless always-on-top drawing progress pill with F7/F8 keycap controls."""
 
     pause_toggled = Signal()
     stop_requested = Signal()
@@ -85,9 +193,11 @@ class MiniHUD(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedSize(360, 54)
+        self.setFixedSize(492, 56)
 
         self._drag_offset: QPoint | None = None
         self._paused: bool = False
@@ -96,7 +206,7 @@ class MiniHUD(QWidget):
         root.setContentsMargins(12, 8, 10, 8)
         root.setSpacing(10)
 
-        # Left: active color chip + pass & stroke readout
+        # Left: active color chip + live brush/hex pass & stroke readout
         self._chip = _ColorChip(self)
         root.addWidget(self._chip, 0, Qt.AlignmentFlag.AlignVCenter)
 
@@ -105,15 +215,15 @@ class MiniHUD(QWidget):
         left_col.setSpacing(1)
 
         self._pass_lbl = QLabel("준비 중", self)
-        self._pass_lbl.setFont(make_ui_font(11, QFont.Weight.DemiBold))
+        self._pass_lbl.setFont(make_mono_font(10, QFont.Weight.DemiBold))
         self._pass_lbl.setStyleSheet(f"color: {COLORS['text_primary']};")
-        self._pass_lbl.setFixedWidth(92)
+        self._pass_lbl.setFixedWidth(128)
         left_col.addWidget(self._pass_lbl)
 
         self._count_lbl = QLabel("0 / 0", self)
         self._count_lbl.setFont(make_mono_font(10))
         self._count_lbl.setStyleSheet(f"color: {COLORS['text_secondary']};")
-        self._count_lbl.setFixedWidth(92)
+        self._count_lbl.setFixedWidth(128)
         left_col.addWidget(self._count_lbl)
         root.addLayout(left_col)
 
@@ -142,26 +252,24 @@ class MiniHUD(QWidget):
         mid_col.addWidget(self._bar)
         root.addLayout(mid_col, 1)
 
-        # Right: Pause (F7) & Stop (F8) monochrome icon buttons
-        self._btn_pause = QPushButton(self)
-        self._btn_pause.setProperty("variant", "subtle")
-        self._btn_pause.setFixedSize(28, 28)
-        self._btn_pause.setIcon(svg_icon("pause", "#D4D8E1", 13))
-        self._btn_pause.setIconSize(QSize(13, 13))
-        self._btn_pause.setToolTip("일시정지 / 재개 (F7)")
-        self._btn_pause.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._btn_pause.clicked.connect(self.pause_toggled.emit)
-        root.addWidget(self._btn_pause)
+        # Right: Explicit F7 일시정지 / F8 중단 keycap buttons
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        btn_row.setSpacing(6)
 
-        self._btn_stop = QPushButton(self)
-        self._btn_stop.setProperty("variant", "danger")
-        self._btn_stop.setFixedSize(28, 28)
-        self._btn_stop.setIcon(svg_icon("stop", "#F87171", 13))
-        self._btn_stop.setIconSize(QSize(13, 13))
+        self._btn_pause = _KeycapButton("F7", "일시정지", tone="neutral", parent=self)
+        self._btn_pause.setFixedWidth(88)
+        self._btn_pause.setToolTip("일시정지 / 재개 (F7)")
+        self._btn_pause.clicked.connect(self.pause_toggled.emit)
+        btn_row.addWidget(self._btn_pause)
+
+        self._btn_stop = _KeycapButton("F8", "중단", tone="danger", parent=self)
+        self._btn_stop.setFixedWidth(66)
         self._btn_stop.setToolTip("긴급 중단 (F8)")
-        self._btn_stop.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_stop.clicked.connect(self.stop_requested.emit)
-        root.addWidget(self._btn_stop)
+        btn_row.addWidget(self._btn_stop)
+
+        root.addLayout(btn_row)
 
     def position_top_center(self) -> None:
         screen = QGuiApplication.primaryScreen()
@@ -174,11 +282,11 @@ class MiniHUD(QWidget):
 
     def set_paused(self, paused: bool) -> None:
         self._paused = bool(paused)
-        self._btn_pause.setIcon(
-            svg_icon("play" if self._paused else "pause", "#F59E0B" if self._paused else "#D4D8E1", 13)
-        )
         if self._paused:
+            self._btn_pause.set_appearance("F7", "재개", tone="amber")
             self._pass_lbl.setText("일시정지")
+        else:
+            self._btn_pause.set_appearance("F7", "일시정지", tone="neutral")
         self._bar.set_state(self._bar._ratio, paused=self._paused)
 
     def update_progress(self, progress: Any) -> None:
@@ -204,22 +312,24 @@ class MiniHUD(QWidget):
         ratio = (done / total) if total > 0 else 0.0
         pct = int(round(max(0.0, min(1.0, ratio)) * 100))
         self._pct_lbl.setText(f"{pct}%")
-        self._eta_lbl.setText(f"{_format_mmss(eta)} 남음" if total > 0 and state != "countdown" else "--:-- 남음")
+        self._eta_lbl.setText(
+            f"{_format_mmss(eta)} 남음" if total > 0 and state != "countdown" else "--:-- 남음"
+        )
         self._bar.set_state(ratio, paused=paused)
 
         if paused:
             self._pass_lbl.setText("일시정지")
-            self._btn_pause.setIcon(svg_icon("play", "#F59E0B", 13))
+            self._btn_pause.set_appearance("F7", "재개", tone="amber")
         elif state == "countdown":
             lbl = message if message else "시작 대기"
-            self._pass_lbl.setText(lbl[:11])
-            self._btn_pause.setIcon(svg_icon("pause", "#D4D8E1", 13))
+            self._pass_lbl.setText(lbl[:16])
+            self._btn_pause.set_appearance("F7", "일시정지", tone="neutral")
         else:
             label = pass_name if pass_name else "그리는 중"
-            if len(label) > 10:
-                label = label[:10]
+            if len(label) > 18:
+                label = label[:18]
             self._pass_lbl.setText(label)
-            self._btn_pause.setIcon(svg_icon("pause", "#D4D8E1", 13))
+            self._btn_pause.set_appearance("F7", "일시정지", tone="neutral")
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

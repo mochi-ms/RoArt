@@ -92,28 +92,33 @@ class WhiteboardProfile:
     name: str
     canvas_rect: NormalizedRect
     safe_zones: list[SafeZone] = field(default_factory=list)
-    pencil_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.5156, 0.4364))
-    eraser_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.5156, 0.4904))
-    bucket_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.5156, 0.5444))
-    slider_top: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.2358, 0.3868))
-    slider_bottom: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.2358, 0.5732))
+    pencil_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.5161, 0.4337))
+    eraser_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.5161, 0.4887))
+    bucket_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.5161, 0.5437))
+    slider_top: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.2363, 0.3906))
+    slider_bottom: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.2363, 0.5868))
     brush_min_value: int = 3
     brush_max_value: int = 60
     brush_min_diameter_frac: float = 0.0065
     brush_max_diameter_frac: float = 0.1120
-    hex_input: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.6380, 0.7420))
+    hex_input: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.6455, 0.7431))
     hsv_square: NormalizedRect = field(
-        default_factory=lambda: NormalizedRect(0.5537, 0.5592, 0.6416, 0.7300)
+        default_factory=lambda: NormalizedRect(0.5537, 0.5573, 0.6426, 0.7066)
     )
     hsv_hue_reversed: bool = True
     value_bar: NormalizedRect = field(
-        default_factory=lambda: NormalizedRect(0.6475, 0.5592, 0.6621, 0.7160)
+        default_factory=lambda: NormalizedRect(0.6484, 0.5573, 0.6602, 0.7066)
     )
-    layer_add_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.6508, 0.3929))
-    color_mode: Literal["hex", "hsv"] = "hex"
+    color_preview_swatch: NormalizedPoint = field(
+        default_factory=lambda: NormalizedPoint(0.5680, 0.7431)
+    )
+    layer_add_btn: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.6508, 0.3925))
+    color_mode: Literal["hex", "hsv"] = "hsv"
     hex_include_hash: bool = True
-    use_bucket_bg: bool = True
+    use_bucket_bg: bool = False
     use_safe_zones: bool = True
+    verify_live_feedback: bool = True
+    draw_rect: NormalizedRect | None = None
     # Optional reference monitor rectangle in virtual desktop pixels (0 = primary monitor)
     monitor_left: int = 0
     monitor_top: int = 0
@@ -150,11 +155,14 @@ class WhiteboardProfile:
             "hsv_square": self.hsv_square.to_dict(),
             "hsv_hue_reversed": self.hsv_hue_reversed,
             "value_bar": self.value_bar.to_dict(),
+            "color_preview_swatch": self.color_preview_swatch.to_dict(),
             "layer_add_btn": self.layer_add_btn.to_dict(),
             "color_mode": self.color_mode,
             "hex_include_hash": self.hex_include_hash,
             "use_bucket_bg": self.use_bucket_bg,
             "use_safe_zones": self.use_safe_zones,
+            "verify_live_feedback": self.verify_live_feedback,
+            "draw_rect": self.draw_rect.to_dict() if self.draw_rect is not None else None,
             "monitor_left": self.monitor_left,
             "monitor_top": self.monitor_top,
             "monitor_width": self.monitor_width,
@@ -180,11 +188,22 @@ class WhiteboardProfile:
             hsv_square=NormalizedRect.from_dict(data["hsv_square"]),
             hsv_hue_reversed=bool(data.get("hsv_hue_reversed", True)),
             value_bar=NormalizedRect.from_dict(data["value_bar"]),
+            color_preview_swatch=(
+                NormalizedPoint.from_dict(data["color_preview_swatch"])
+                if data.get("color_preview_swatch") is not None
+                else NormalizedPoint(0.5680, 0.7431)
+            ),
             layer_add_btn=NormalizedPoint.from_dict(data["layer_add_btn"]),
-            color_mode=data.get("color_mode", "hex"),
+            color_mode=data.get("color_mode", "hsv"),
             hex_include_hash=bool(data.get("hex_include_hash", True)),
-            use_bucket_bg=bool(data.get("use_bucket_bg", True)),
+            use_bucket_bg=bool(data.get("use_bucket_bg", False)),
             use_safe_zones=bool(data.get("use_safe_zones", True)),
+            verify_live_feedback=bool(data.get("verify_live_feedback", True)),
+            draw_rect=(
+                NormalizedRect.from_dict(data["draw_rect"])
+                if data.get("draw_rect") is not None
+                else None
+            ),
             monitor_left=int(data.get("monitor_left", 0)),
             monitor_top=int(data.get("monitor_top", 0)),
             monitor_width=int(data.get("monitor_width", 0)),
@@ -266,13 +285,13 @@ class StyleConfig:
     """Photo-to-Art preprocessing settings."""
 
     style_mode: Literal["original", "anime", "oil", "watercolor", "sketch"] = "original"
-    strength: float = 0.65
+    strength: float = 0.60
     brightness: float = 0.0
     contrast: float = 1.04
-    saturation: float = 1.08
-    sharpness: float = 0.20
+    saturation: float = 1.06
+    sharpness: float = 0.25
     lineart_weight: float = 0.35
-    fit_mode: Literal["cover", "contain", "stretch"] = "cover"
+    fit_mode: Literal["cover", "contain", "stretch"] = "contain"
     bg_fill_rgb: tuple[int, int, int] = (255, 255, 255)
 
 
@@ -280,40 +299,42 @@ class StyleConfig:
 class RenderConfig:
     """Stroke synthesis and quality-vs-speed parameters."""
 
-    engine_mode: Literal["painterly", "vector_anime", "precision_rle", "fast_sketch"] = "painterly"
+    engine_mode: Literal["painterly", "vector_anime", "precision_rle", "fast_sketch"] = "precision_rle"
     quality_preset: Literal["fast", "balanced", "high", "ultra"] = "balanced"
     canvas_res: int = 384
     num_colors: int = 64
-    brush_tiers: list[float] = field(default_factory=lambda: [0.065, 0.032, 0.016, 0.008])
+    brush_tiers: list[float] = field(default_factory=lambda: [0.042, 0.018, 0.0075])
     max_strokes: int = 2400
-    detail_error_threshold: float = 6.5
+    detail_error_threshold: float = 6.0
     edge_boost: float = 1.65
     add_lineart_pass: bool = False
-    use_bucket_bg: bool = True
+    use_bucket_bg: bool = False
     respect_safe_zones: bool = True
-    safe_inset_frame: bool = False  # If True, frames entire artwork strictly inside obstacle-free inner box
+    safe_inset_frame: bool = True  # Frame entire artwork strictly inside obstacle-free inner box by default
 
     @classmethod
     def from_preset(
         cls,
         preset: Literal["fast", "balanced", "high", "ultra"],
-        engine_mode: Literal["painterly", "vector_anime", "precision_rle", "fast_sketch"] = "painterly",
+        engine_mode: Literal["painterly", "vector_anime", "precision_rle", "fast_sketch"] = "precision_rle",
         min_brush_frac: float = 0.0065,
     ) -> RenderConfig:
         b_min = max(0.0055, min_brush_frac)
-        b_small = max(0.0080, b_min * 1.25)
-        b_mid = min(0.045, max(0.022, b_min * 4.5))
-        b_large = min(0.095, max(0.055, b_min * 9.5))
+        b_fine = max(0.0072, b_min * 1.12)
+        b_mid = min(0.026, max(0.016, b_min * 2.8))
+        b_coarse = min(0.052, max(0.036, b_min * 6.4))
         if preset == "fast":
             return cls(
                 engine_mode=engine_mode,
                 quality_preset="fast",
                 canvas_res=320,
                 num_colors=36,
-                brush_tiers=[b_large, b_mid, max(0.012, b_small * 1.4)],
+                brush_tiers=[b_coarse, b_mid, max(0.010, b_fine * 1.3)],
                 max_strokes=1100,
-                detail_error_threshold=10.0,
+                detail_error_threshold=9.5,
                 edge_boost=1.5,
+                use_bucket_bg=False,
+                safe_inset_frame=True,
             )
         if preset == "high":
             return cls(
@@ -321,10 +342,12 @@ class RenderConfig:
                 quality_preset="high",
                 canvas_res=416,
                 num_colors=96,
-                brush_tiers=[b_large, b_mid, max(0.014, b_min * 2.2), max(0.0070, b_min * 1.08)],
+                brush_tiers=[b_coarse, b_mid, b_fine],
                 max_strokes=3800,
-                detail_error_threshold=4.5,
+                detail_error_threshold=4.2,
                 edge_boost=1.8,
+                use_bucket_bg=False,
+                safe_inset_frame=True,
             )
         if preset == "ultra":
             return cls(
@@ -332,20 +355,24 @@ class RenderConfig:
                 quality_preset="ultra",
                 canvas_res=448,
                 num_colors=128,
-                brush_tiers=[b_large, b_mid, max(0.015, b_min * 2.4), b_min],
+                brush_tiers=[b_coarse, b_mid, b_min],
                 max_strokes=5400,
-                detail_error_threshold=3.2,
+                detail_error_threshold=3.0,
                 edge_boost=2.0,
+                use_bucket_bg=False,
+                safe_inset_frame=True,
             )
         return cls(
             engine_mode=engine_mode,
             quality_preset="balanced",
             canvas_res=384,
             num_colors=64,
-            brush_tiers=[b_large, b_mid, max(0.016, b_min * 2.5), b_small],
+            brush_tiers=[b_coarse, b_mid, b_fine],
             max_strokes=2400,
-            detail_error_threshold=6.5,
+            detail_error_threshold=6.0,
             edge_boost=1.65,
+            use_bucket_bg=False,
+            safe_inset_frame=True,
         )
 
 

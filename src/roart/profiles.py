@@ -23,26 +23,28 @@ def default_podiums_profile() -> WhiteboardProfile:
     """Default 16:9 Roblox Podiums whiteboard profile measured from real game UI (brush 3..60)."""
     return WhiteboardProfile(
         name="Podiums 16:9 (Default)",
-        canvas_rect=NormalizedRect(0.2236, 0.2091, 0.5381, 0.7700),
+        canvas_rect=NormalizedRect(0.2236, 0.2083, 0.5391, 0.7691),
         safe_zones=default_podiums_safe_zones(),
-        pencil_btn=NormalizedPoint(0.5156, 0.4364),
-        eraser_btn=NormalizedPoint(0.5156, 0.4904),
-        bucket_btn=NormalizedPoint(0.5156, 0.5444),
-        slider_top=NormalizedPoint(0.2358, 0.3868),
-        slider_bottom=NormalizedPoint(0.2358, 0.5732),
+        pencil_btn=NormalizedPoint(0.5161, 0.4337),
+        eraser_btn=NormalizedPoint(0.5161, 0.4887),
+        bucket_btn=NormalizedPoint(0.5161, 0.5437),
+        slider_top=NormalizedPoint(0.2363, 0.3906),
+        slider_bottom=NormalizedPoint(0.2363, 0.5868),
         brush_min_value=3,
         brush_max_value=60,
         brush_min_diameter_frac=0.0065,
         brush_max_diameter_frac=0.1120,
-        hex_input=NormalizedPoint(0.6380, 0.7420),
-        hsv_square=NormalizedRect(0.5537, 0.5592, 0.6416, 0.7300),
+        hex_input=NormalizedPoint(0.6455, 0.7431),
+        hsv_square=NormalizedRect(0.5537, 0.5573, 0.6426, 0.7066),
         hsv_hue_reversed=True,
-        value_bar=NormalizedRect(0.6475, 0.5592, 0.6621, 0.7160),
-        layer_add_btn=NormalizedPoint(0.6508, 0.3929),
-        color_mode="hex",
+        value_bar=NormalizedRect(0.6484, 0.5573, 0.6602, 0.7066),
+        color_preview_swatch=NormalizedPoint(0.5680, 0.7431),
+        layer_add_btn=NormalizedPoint(0.6508, 0.3925),
+        color_mode="hsv",
         hex_include_hash=True,
-        use_bucket_bg=True,
+        use_bucket_bg=False,
         use_safe_zones=True,
+        verify_live_feedback=True,
     )
 
 
@@ -95,9 +97,23 @@ class ProfileStore:
 
         try:
             raw: dict[str, Any] = json.loads(self.profiles_path.read_text(encoding="utf-8"))
+            schema_v = int(raw.get("schema_version", 1))
             profiles = dict(builtins)
             for name, pdata in raw.get("profiles", {}).items():
-                profiles[name] = WhiteboardProfile.from_dict(pdata)
+                if schema_v < 3 and name == "Podiums 16:9 (Default)":
+                    # Refresh built-in Podiums profile with Codex-verified v3 HSV bounds & settings
+                    continue
+                prof = WhiteboardProfile.from_dict(pdata)
+                if schema_v < 3:
+                    # Migrate legacy v1/v2 profiles away from read-only Hex & logical DPI mismatch
+                    if "Podiums" in name:
+                        prof.color_mode = "hsv"
+                        prof.use_bucket_bg = False
+                    prof.monitor_left = 0
+                    prof.monitor_top = 0
+                    prof.monitor_width = 0
+                    prof.monitor_height = 0
+                profiles[name] = prof
             active_name = raw.get("active_profile", active_name)
             if active_name not in profiles:
                 active_name = next(iter(profiles))
@@ -115,6 +131,7 @@ class ProfileStore:
     ) -> None:
         self.config_dir.mkdir(parents=True, exist_ok=True)
         payload = {
+            "schema_version": 3,
             "active_profile": active_name,
             "timing": timing.to_dict(),
             "profiles": {name: p.to_dict() for name, p in profiles.items()},
