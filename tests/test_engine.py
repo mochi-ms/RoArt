@@ -141,3 +141,23 @@ def test_full_end_to_end_engine_to_60fps_podiums_simulator() -> None:
     ssim_replayed, psnr_replayed, _ = compute_quality_metrics(plan.simulated_canvas, report.canvas_rgb)
     assert ssim_replayed >= 0.85, f"Replayed whiteboard diverged from preview: SSIM={ssim_replayed:.3f}"
     assert psnr_replayed >= 20.0
+
+
+def test_serpentine_artist_order_and_portrait_inset() -> None:
+    """Verify continuous serpentine fills, strict artist-stage ordering, and zero-clip portrait inset."""
+    src = _make_rich_test_image(360)[:, 30:330]  # 300x360 vertical portrait
+    profile = default_podiums_profile()
+    timing = TIMING_PRESETS["balanced"]
+    rcfg = RenderConfig.from_preset("balanced", engine_mode="precision_rle")
+    rcfg.safe_inset_frame = True
+
+    plan = build_paint_plan(src, StyleConfig(fit_mode="contain"), rcfg, profile, timing)
+    assert plan.stats.clipped_strokes == 0
+    assert plan.stats.ssim_score >= 0.85
+    # Verify multi-row serpentine zigzag strokes (>2 vertices) were synthesized
+    assert any(len(s.points) >= 4 for s in plan.strokes), "Expected continuous serpentine fill strokes"
+    # Verify any specular catchlights ('35_highlights') appear strictly after all fill strokes
+    fill_indices = [i for i, s in enumerate(plan.strokes) if s.pass_name.startswith("1")]
+    hl_indices = [i for i, s in enumerate(plan.strokes) if "highlight" in s.pass_name]
+    if fill_indices and hl_indices:
+        assert min(hl_indices) > max(fill_indices)

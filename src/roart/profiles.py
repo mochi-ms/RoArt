@@ -10,12 +10,12 @@ from roart.models import NormalizedPoint, NormalizedRect, SafeZone, TimingProfil
 
 
 def default_podiums_safe_zones() -> list[SafeZone]:
-    """Exact overlay button exclusion zones measured from Roblox Podiums whiteboard (+2.2% safety margin)."""
+    """Exact overlay button exclusion zones measured from Roblox Podiums whiteboard (+1.8% safety margin)."""
     return [
-        SafeZone("Undo / Redo", NormalizedRect(0.000, 0.000, 0.230, 0.130), True),
-        SafeZone("Trash / Close", NormalizedRect(0.768, 0.000, 1.000, 0.130), True),
-        SafeZone("Brush Slider", NormalizedRect(0.000, 0.275, 0.095, 0.725), True),
-        SafeZone("Tool Dock", NormalizedRect(0.860, 0.332, 1.000, 0.670), True),
+        SafeZone("Undo / Redo", NormalizedRect(0.000, 0.000, 0.228, 0.122), True),
+        SafeZone("Trash / Close", NormalizedRect(0.770, 0.000, 1.000, 0.122), True),
+        SafeZone("Brush Slider", NormalizedRect(0.000, 0.275, 0.088, 0.725), True),
+        SafeZone("Tool Dock", NormalizedRect(0.868, 0.332, 1.000, 0.670), True),
     ]
 
 

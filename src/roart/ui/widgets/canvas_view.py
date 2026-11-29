@@ -905,18 +905,14 @@ class CanvasView(QWidget):
             p.restore()
             return
 
-        # Optional inner safe-inset rectangle indicator (matches engine's exact obstacle-free square)
+        # Optional inner safe-inset rectangle indicator (matches engine's obstacle-free frame)
         if self._safe_inset_frame:
-            avail_w = 0.851 - 0.104
-            avail_h = 0.975 - 0.140
-            side = min(avail_w, avail_h)
-            ix0 = 0.104 + 0.5 * (avail_w - side)
-            iy0 = 0.140 + 0.5 * (avail_h - side)
+            ix0, iy0, ix1, iy1 = 0.098, 0.132, 0.858, 0.980
             inset = QRectF(
                 art.left() + art.width() * ix0,
                 art.top() + art.height() * iy0,
-                art.width() * side,
-                art.height() * side,
+                art.width() * (ix1 - ix0),
+                art.height() * (iy1 - iy0),
             )
             p.setPen(QPen(QColor(34, 197, 94, 185), 1.0, Qt.PenStyle.DashLine))
             p.setBrush(Qt.BrushStyle.NoBrush)

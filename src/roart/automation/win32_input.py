@@ -114,6 +114,8 @@ def _setup_win32_apis() -> tuple[Any, Any, Any]:
 
     user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     user32.GetCursorPos.restype = wintypes.BOOL
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = wintypes.SHORT
 
     user32.OpenClipboard.argtypes = [wintypes.HWND]
     user32.OpenClipboard.restype = wintypes.BOOL
@@ -268,6 +270,7 @@ class InputBackend(ABC):
         text: str,
         settle_ms: float = 15.0,
         use_unicode_typing: bool = False,
+        fast_clear: bool = False,
     ) -> None:
         """Select all, clear, paste (or Unicode-type) text, and press Enter."""
 
@@ -331,6 +334,15 @@ class Win32InputBackend(InputBackend):
         if _USER32.GetCursorPos(ctypes.byref(pt)):
             return (int(pt.x), int(pt.y))
         return (0, 0)
+
+    def is_left_down_os(self) -> bool:
+        """Check live OS left mouse button state via GetAsyncKeyState(VK_LBUTTON)."""
+        if _USER32 is None:
+            return False
+        try:
+            return bool(int(_USER32.GetAsyncKeyState(0x01)) & 0x8000)
+        except Exception:
+            return False
 
     def _send_inputs(self, inputs: list[_INPUT]) -> None:
         if _USER32 is None or not inputs:
@@ -509,6 +521,7 @@ class Win32InputBackend(InputBackend):
         text: str,
         settle_ms: float = 15.0,
         use_unicode_typing: bool = False,
+        fast_clear: bool = False,
     ) -> None:
         # 1. Pre-stage clipboard BEFORE clearing so Ctrl+V has zero race condition
         saved_text: str | None = None
@@ -522,28 +535,32 @@ class Win32InputBackend(InputBackend):
                     _USER32.CloseClipboard()
 
         try:
-            # 2. Select all & completely wipe existing text (Ctrl+A + Backspace x8 + Extended Delete x4)
+            # 2. Select all & wipe existing text:
+            #    fast_clear=True (Attempt 1 after double-click): Ctrl+A + 2x Backspace (200ms faster!)
+            #    fast_clear=False (retry fallback): Ctrl+A + 8x Backspace + 4x Extended Delete
             self._send_ctrl_combo(VK_A, hold_ms=26.0)
-            self.sleep_ms(max(settle_ms, 28.0))
-            for _ in range(8):
+            self.sleep_ms(max(settle_ms, 26.0))
+            n_back = 2 if fast_clear else 8
+            n_del = 0 if fast_clear else 4
+            for _ in range(n_back):
                 self._tap_vk(VK_BACK, hold_ms=12.0)
                 self.sleep_ms(8.0)
-            for _ in range(4):
+            for _ in range(n_del):
                 self._tap_vk(VK_DELETE, hold_ms=12.0)
                 self.sleep_ms(8.0)
-            self.sleep_ms(max(settle_ms, 24.0))
+            self.sleep_ms(max(settle_ms, 22.0))
 
             # 3. Paste via LControl+V (bypasses Korean IME '한') or Unicode fallback, then Enter
             if use_unicode_typing or not clipboard_written:
                 self._type_unicode_fallback(text)
                 self.sleep_ms(max(settle_ms, 35.0))
             else:
-                self._send_ctrl_combo(VK_V, hold_ms=32.0)
+                self._send_ctrl_combo(VK_V, hold_ms=30.0)
                 # Keep clipboard intact long enough for 60fps Roblox to read Ctrl+V cleanly
-                self.sleep_ms(max(settle_ms, 95.0))
+                self.sleep_ms(max(settle_ms, 90.0))
 
-            self._tap_vk(VK_RETURN, hold_ms=30.0)
-            self.sleep_ms(max(settle_ms, 65.0))
+            self._tap_vk(VK_RETURN, hold_ms=28.0)
+            self.sleep_ms(max(settle_ms, 60.0))
         finally:
             if clipboard_written and saved_text is not None:
                 if self._open_clipboard_retry():
@@ -614,6 +631,7 @@ class RecordingMockBackend(InputBackend):
         text: str,
         settle_ms: float = 15.0,
         use_unicode_typing: bool = False,
+        fast_clear: bool = False,
     ) -> None:
         self.pasted_texts.append(text)
         self.events.append(

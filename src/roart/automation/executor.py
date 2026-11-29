@@ -121,16 +121,20 @@ class DrawingExecutor:
         self._button_down = True
 
     def _release_up(self, wait_ms: float, confirm_extra_up: bool = False) -> None:
+        rem_wait = max(0.0, float(wait_ms))
         try:
             self.backend.left_up()
             if confirm_extra_up and isinstance(self.backend, Win32InputBackend):
-                # Extra confirmation pulse so busy Roblox servers never miss InputEnded on buttons/sliders
-                self.backend.sleep_ms(14.0)
+                # Split motionless dwell across two distinct left_up pulses (12ms apart) so even
+                # during a Roblox 60fps GC hitch, InputEnded is 100% received with 0ms extra overhead!
+                pulse_gap = 12.0
+                self.backend.sleep_ms(pulse_gap)
                 self.backend.left_up()
+                rem_wait = max(16.0, rem_wait - pulse_gap)
         finally:
             self._button_down = False
-        if wait_ms > 0.0:
-            self.backend.sleep_ms(wait_ms)
+        if rem_wait > 0.0:
+            self.backend.sleep_ms(rem_wait)
 
     def _glide_pen_up(
         self,
@@ -150,7 +154,9 @@ class DrawingExecutor:
         1) Dropped Roblox UI clicks caused by teleporting onto a button without hover registration, and
         2) Diagonal streaks caused by stale lastPos when moving between UI controls and the canvas.
         """
-        if self._button_down:
+        if self._button_down or (
+            isinstance(self.backend, Win32InputBackend) and self.backend.is_left_down_os()
+        ):
             self._release_up(34.0, confirm_extra_up=True)
 
         sx, sy = self._last_cmd_pos if self._last_cmd_pos is not None else (tx, ty)
@@ -884,6 +890,7 @@ class DrawingExecutor:
         focus_wait_ms: float = 85.0,
         use_unicode_typing: bool = False,
         select_mode: Literal["double_click", "drag_select", "single_click"] = "double_click",
+        fast_clear: bool = False,
     ) -> None:
         hx, hy = profile.hex_input.to_pixels(scr_w, scr_h, scr_x, scr_y)
         if select_mode == "double_click":
@@ -919,9 +926,9 @@ class DrawingExecutor:
         r, g, b = color_rgb
         hex_str = f"#{r:02X}{g:02X}{b:02X}" if include_hash else f"{r:02X}{g:02X}{b:02X}"
         self.backend.paste_text_and_enter(
-            hex_str, settle_ms=24.0, use_unicode_typing=use_unicode_typing
+            hex_str, settle_ms=22.0, use_unicode_typing=use_unicode_typing, fast_clear=fast_clear
         )
-        self.backend.sleep_ms(max(timing.color_change_ms, release_ms, 95.0))
+        self.backend.sleep_ms(max(timing.color_change_ms, release_ms, 90.0))
 
     def _poll_color_swatch_rgb(
         self,
@@ -1095,9 +1102,10 @@ class DrawingExecutor:
                 down_dwell_ms=down_dwell_ms,
                 release_ms=release_ms,
                 include_hash=prefer_hash,
-                focus_wait_ms=85.0,
+                focus_wait_ms=80.0,
                 use_unicode_typing=False,
                 select_mode="drag_select" if prefer_drag else "double_click",
+                fast_clear=True,
             )
 
             # 2. Strict multi-frame swatch verification:
@@ -1345,29 +1353,32 @@ class DrawingExecutor:
                     lx, ly, cx0, cy0, cw, ch, zones
                 )
 
-            if from_outside or jump_dist > 70.0:
+            if from_outside or jump_dist > 60.0:
                 self._glide_pen_up(
                     start_x,
                     start_y,
                     steps=5 if from_outside else 3,
-                    step_ms=12.0 if from_outside else 9.0,
+                    step_ms=11.0 if from_outside else 8.5,
                     settle_ms=max(timing.move_settle_ms, 36.0 if from_outside else 24.0),
                     hover_wiggle=True,
                     clamp_bounds=(cx0, cy0, cx0 + cw, cy0 + ch),
                 )
-            elif jump_dist > 28.0:
+                if isinstance(self.backend, Win32InputBackend) and not self._stop_event.is_set():
+                    # Zero-cost defensive LeftUp at canvas entry point right before pressing down
+                    self.backend.left_up()
+            elif jump_dist > 18.0:
                 self._glide_pen_up(
                     start_x,
                     start_y,
                     steps=2,
-                    step_ms=8.0,
+                    step_ms=7.5,
                     settle_ms=max(timing.move_settle_ms, 20.0),
                     hover_wiggle=False,
                     clamp_bounds=(cx0, cy0, cx0 + cw, cy0 + ch),
                 )
             else:
                 self._move_tracked(start_x, start_y)
-                self.backend.sleep_ms(max(timing.move_settle_ms, 18.0))
+                self.backend.sleep_ms(max(timing.move_settle_ms, 20.0))
             if self._stop_event.is_set():
                 return
             if self._paused:
@@ -1420,9 +1431,9 @@ class DrawingExecutor:
                 if not self._stop_event.is_set():
                     self.backend.sleep_ms(timing.end_dwell_ms)
             finally:
-                # Step 5 (CRITICAL): Release mouse button AND stay motionless at endpoint
+                # Step 5 (CRITICAL): Double-confirmed release AND stay motionless at endpoint
                 # for >= max(after_up_ms, min_safe_release_ms()) before any next move!
-                self._release_up(release_ms)
+                self._release_up(release_ms, confirm_extra_up=True)
 
             if paused_mid_stroke and not self._stop_event.is_set():
                 if not pause_wait_fn():

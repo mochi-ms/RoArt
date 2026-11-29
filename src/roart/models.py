@@ -321,7 +321,7 @@ class RenderConfig:
     ) -> RenderConfig:
         b_min = max(0.0055, min_brush_frac)
         b_fine = max(0.0072, b_min * 1.12)
-        b_mid = min(0.026, max(0.016, b_min * 2.8))
+        b_mid = min(0.024, max(0.015, b_min * 2.5))
         b_coarse = min(0.052, max(0.036, b_min * 6.4))
         if preset == "fast":
             return cls(
