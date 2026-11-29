@@ -523,16 +523,23 @@ def _synthesize_painterly(
 
         if is_coarse and rad >= 2.2:
             ref_lab_color = cv2.GaussianBlur(target_lab, (0, 0), sigmaX=max(0.8, rad * 0.35))
+            # Prevent thick coarse/mid dark brushes from bleeding past hair/face boundaries onto white!
+            homog_mask = _compute_local_homogeneity_mask(
+                target_lab,
+                rad_px=rad,
+                max_std=14.0 if t_idx == 0 else 11.5,
+            )
         else:
             ref_lab_color = target_lab
+            homog_mask = None
 
         step_factor = 0.66 if t_idx == 0 else (0.60 if is_coarse else 0.50)
         grid_step = max(2, int(round(diam_px * step_factor)))
         tier_thresh = base_thresh * (1.02 if t_idx == 0 else (0.90 if is_coarse else 0.68))
 
-        step_px = max(1.4, diam_px * 0.42)
-        max_half_steps = 8 if t_idx == 0 else (7 if is_coarse else 6)
-        color_tol = 18.0 if t_idx == 0 else (14.5 if is_coarse else 11.0)
+        step_px = max(1.5, diam_px * 0.44)
+        max_half_steps = 8 if t_idx == 0 else (7 if is_coarse else 7)
+        color_tol = 18.0 if t_idx == 0 else (14.5 if is_coarse else 12.8)
         color_tol_sq = color_tol * color_tol
         fc = 0.72
         pass_name = f"1{t_idx}_tier_{t_idx}"
@@ -576,6 +583,8 @@ def _synthesize_painterly(
                 px = ox + gx_i * grid_step + (local_off % grid_step)
                 if py >= res or px >= res or safe_mask[py, px]:
                     continue
+                if homog_mask is not None and not homog_mask[py, px]:
+                    continue
 
                 if vcanvas.w_err[py, px] < tier_thresh * 0.72:
                     continue
@@ -607,6 +616,8 @@ def _synthesize_painterly(
                         ix = int(round(nx))
                         iy = int(round(ny))
                         if ix < 1 or ix >= res - 1 or iy < 1 or iy >= res - 1 or safe_mask[iy, ix]:
+                            break
+                        if homog_mask is not None and not homog_mask[iy, ix]:
                             break
 
                         t_c = ref_lab_color[iy, ix]
@@ -644,10 +655,14 @@ def _synthesize_painterly(
                 raw_pts_px = bwd + [(float(px), float(py))] + fwd
 
                 if len(raw_pts_px) == 1:
-                    if is_coarse:
+                    if is_coarse or vcanvas.w_err[py, px] < tier_thresh * 1.35:
                         continue
-                    x_e = min(float(res - 2), float(px) + max(1.0, diam_px * 0.35))
-                    raw_pts_px = [(float(px), float(py)), (x_e, float(py))]
+                    # Extend cleanly along local edge tangent (~5-6px on Roblox) instead of a 1px dust dot
+                    tx_d, ty_d = float(tx_map[py, px]), float(ty_map[py, px])
+                    span = max(2.6, diam_px * 0.85)
+                    x_e = max(1.0, min(float(res - 2), float(px) + tx_d * span))
+                    y_e = max(1.0, min(float(res - 2), float(py) + ty_d * span))
+                    raw_pts_px = [(float(px), float(py)), (x_e, y_e)]
 
                 norm_pts = [(x * inv_scale, y * inv_scale) for x, y in raw_pts_px]
                 simp = simplify_polyline(norm_pts, epsilon=0.0020)
@@ -692,8 +707,8 @@ def _synthesize_painterly(
         tx_f = np.where(mag_f > 0.35, -gy_f * inv_mf, 1.0).astype(np.float32)
         ty_f = np.where(mag_f > 0.35, gx_f * inv_mf, 0.0).astype(np.float32)
 
-        p_step_px = max(1.2, fine_diam_px * 0.40)
-        p_tol_sq = 10.0 * 10.0
+        p_step_px = max(1.5, fine_diam_px * 0.45)
+        p_tol_sq = 13.0 * 13.0
         emitted_p = 0
 
         polish_sweeps = [
@@ -773,7 +788,14 @@ def _synthesize_painterly(
                 bwd.reverse()
                 raw_pts = bwd + [(float(px), float(py))] + fwd
                 if len(raw_pts) == 1:
-                    raw_pts = [(float(px), float(py)), (min(float(res - 2), float(px) + 1.2), float(py))]
+                    # Skip low-priority 1px noise specks; keep genuine high-contrast features (eyes/lashes)
+                    if vcanvas.w_err[py, px] < polish_thresh * 1.45:
+                        continue
+                    tx_d, ty_d = float(tx_f[py, px]), float(ty_f[py, px])
+                    span = max(2.6, fine_diam_px * 0.85)
+                    x_e = max(1.0, min(float(res - 2), float(px) + tx_d * span))
+                    y_e = max(1.0, min(float(res - 2), float(py) + ty_d * span))
+                    raw_pts = [(float(px), float(py)), (x_e, y_e)]
 
                 norm_pts = [(x * inv_scale, y * inv_scale) for x, y in raw_pts]
                 simp = simplify_polyline(norm_pts, epsilon=0.0018)

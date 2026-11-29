@@ -1196,9 +1196,9 @@ class DrawingExecutor:
                 if matched:
                     self._hex_fail_streak = 0
                 elif not self._stop_event.is_set():
-                    # Rescue THIS color via closed-loop HSV without abandoning Hex on a 1-time miss
+                    # Rescue THIS color via closed-loop HSV; switch session to fast HSV after 2 full-fail colors
                     self._hex_fail_streak = int(getattr(self, "_hex_fail_streak", 0)) + 1
-                    if self._hex_fail_streak >= 3:
+                    if self._hex_fail_streak >= 2:
                         self._session_force_hsv = True
                     self._switch_color_hsv_closed_loop(
                         color_rgb=color_rgb,
@@ -1366,19 +1366,39 @@ class DrawingExecutor:
                 if isinstance(self.backend, Win32InputBackend) and not self._stop_event.is_set():
                     # Zero-cost defensive LeftUp at canvas entry point right before pressing down
                     self.backend.left_up()
-            elif jump_dist > 18.0:
-                self._glide_pen_up(
-                    start_x,
-                    start_y,
-                    steps=2,
-                    step_ms=7.5,
-                    settle_ms=max(timing.move_settle_ms, 20.0),
-                    hover_wiggle=False,
-                    clamp_bounds=(cx0, cy0, cx0 + cw, cy0 + ch),
-                )
             else:
-                self._move_tracked(start_x, start_y)
-                self.backend.sleep_ms(max(timing.move_settle_ms, 20.0))
+                # Universal 2-event pen-UP hover-wiggle for EVERY canvas jump (<=60px) inside the
+                # existing move_settle budget (0ms extra overhead!): forces Roblox to register two
+                # distinct pen-UP MouseMoved frames at (start_x, start_y) before MouseButton1Down!
+                if jump_dist > 18.0:
+                    self._glide_pen_up(
+                        start_x,
+                        start_y,
+                        steps=2,
+                        step_ms=7.0,
+                        settle_ms=0.0,
+                        hover_wiggle=False,
+                        clamp_bounds=(cx0, cy0, cx0 + cw, cy0 + ch),
+                    )
+                cx1_b = cx0 + cw
+                cy1_b = cy0 + ch
+                wx, wy = start_x, start_y
+                for cand_x, cand_y in (
+                    (start_x + 2, start_y),
+                    (start_x - 2, start_y),
+                    (start_x, start_y + 2),
+                    (start_x, start_y - 2),
+                ):
+                    if cx0 <= cand_x <= cx1_b and cy0 <= cand_y <= cy1_b:
+                        if not self._is_pixel_in_safe_zone(cand_x, cand_y, cx0, cy0, cw, ch, zones):
+                            wx, wy = cand_x, cand_y
+                            break
+                if (wx, wy) != (start_x, start_y) and not self._stop_event.is_set():
+                    self._move_tracked(wx, wy)
+                    self.backend.sleep_ms(10.0)
+                if not self._stop_event.is_set():
+                    self._move_tracked(start_x, start_y)
+                    self.backend.sleep_ms(max(16.0, float(timing.move_settle_ms) - 10.0))
             if self._stop_event.is_set():
                 return
             if self._paused:
@@ -1390,25 +1410,12 @@ class DrawingExecutor:
             try:
                 self.backend.sleep_ms(down_dwell_ms)
 
-                # Compute remaining polyline span to detect single-point dots
+                cur_x, cur_y = start_x, start_y
+                drag_travel_px = 0.0
+                drag_steps = 0
+                drag_time_ms = 0.0
+
                 if idx == total_pts - 1:
-                    # Single-point dot: nudge slightly horizontally (or fallback direction)
-                    # only if destination pixel is also outside all enabled SafeZones.
-                    nudge = max(1, int(round(timing.min_drag_for_dot_px)))
-                    cx1 = cx0 + cw
-                    cy1 = cy0 + ch
-                    candidates = [
-                        (start_x + nudge, start_y),
-                        (start_x - nudge, start_y),
-                        (start_x, start_y + nudge),
-                        (start_x, start_y - nudge),
-                    ]
-                    for nx, ny in candidates:
-                        if cx0 <= nx <= cx1 and cy0 <= ny <= cy1:
-                            if not self._is_pixel_in_safe_zone(nx, ny, cx0, cy0, cw, ch, zones):
-                                self._move_tracked(nx, ny)
-                                self.backend.sleep_ms(timing.drag_step_ms)
-                                break
                     idx = total_pts
                 else:
                     idx += 1
@@ -1423,9 +1430,49 @@ class DrawingExecutor:
                         if self._is_pixel_in_safe_zone(nx, ny, cx0, cy0, cw, ch, zones):
                             idx += 1
                             break
+                        seg_d = math.hypot(nx - cur_x, ny - cur_y)
                         self._move_tracked(nx, ny)
                         self.backend.sleep_ms(timing.drag_step_ms)
+                        drag_travel_px += seg_d
+                        drag_steps += 1
+                        drag_time_ms += float(timing.drag_step_ms)
+                        cur_x, cur_y = nx, ny
                         idx += 1
+
+                # CRITICAL PODIUMS ANTI-BRIDGE GUARD:
+                # Roblox Podiums ignores micro-drags < 4px and leaves `lastPos` uncleared on InputEnded,
+                # causing the NEXT stroke to connect back to this dot with a straight wireframe line!
+                # Guarantee >= 5px cumulative drag across >= 2 moves (>= 18ms) via a tight out-and-back
+                # micro-tick (looks like a clean 1-brush dot while ALWAYS registering & clearing lastPos!).
+                if (
+                    not self._stop_event.is_set()
+                    and not paused_mid_stroke
+                    and (drag_travel_px < 5.0 or drag_steps < 2)
+                ):
+                    nudge = max(3, int(round(max(timing.min_drag_for_dot_px, 3.0))))
+                    cx1 = cx0 + cw
+                    cy1 = cy0 + ch
+                    for nx, ny in (
+                        (cur_x + nudge, cur_y),
+                        (cur_x - nudge, cur_y),
+                        (cur_x, cur_y + nudge),
+                        (cur_x, cur_y - nudge),
+                    ):
+                        if cx0 <= nx <= cx1 and cy0 <= ny <= cy1:
+                            if not self._is_pixel_in_safe_zone(nx, ny, cx0, cy0, cw, ch, zones):
+                                tick_ms = max(float(timing.drag_step_ms), 9.0)
+                                self._move_tracked(nx, ny)
+                                self.backend.sleep_ms(tick_ms)
+                                drag_time_ms += tick_ms
+                                if not self._stop_event.is_set():
+                                    self._move_tracked(cur_x, cur_y)
+                                    self.backend.sleep_ms(tick_ms)
+                                    drag_time_ms += tick_ms
+                                break
+
+                # Ensure active drag spans at least 1 full 60fps Roblox InputChanged frame (>= 18ms)
+                if not self._stop_event.is_set() and not paused_mid_stroke and drag_time_ms < 18.0:
+                    self.backend.sleep_ms(18.0 - drag_time_ms)
 
                 # Step 4: Dwell cleanly at the stroke endpoint before releasing
                 if not self._stop_event.is_set():

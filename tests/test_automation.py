@@ -257,3 +257,51 @@ def test_highres_timer_and_hotkeys_lifecycle() -> None:
     mon.start()
     mon.stop()
     mon.stop()
+
+
+def test_short_dots_enforce_min_drag_and_hover_wiggle_anti_bridge() -> None:
+    """Every short <=2px dot must get >=2 pen-UP hover moves and >=5px active drag to kill Podiums bridges."""
+    profile = default_podiums_profile()
+    timing = TIMING_PRESETS["balanced"]
+    backend = RecordingMockBackend(width=2560, height=1440, realtime=False)
+    executor = DrawingExecutor(backend=backend)
+    dots = [
+        Stroke(
+            points=[(0.40 + i * 0.015, 0.50), (0.40 + i * 0.015 + 0.001, 0.50)],
+            color_rgb=(20, 20, 30),
+            brush_diameter_frac=0.0065,
+        )
+        for i in range(5)
+    ]
+    res = executor.execute(_make_plan(dots), profile, timing, countdown_s=0.0)
+    assert res.state == "finished"
+
+    pos = (0, 0)
+    in_down = False
+    pre_up_moves = 0
+    canvas_strokes: list[tuple[int, int, float]] = []
+    cur_travel = 0.0
+    cur_moves = 0
+    cur_pre = 0
+    for _, et, args in backend.events:
+        if et == "move_to":
+            if in_down:
+                cur_travel += ((args[0] - pos[0]) ** 2 + (args[1] - pos[1]) ** 2) ** 0.5
+                cur_moves += 1
+            else:
+                pre_up_moves += 1
+            pos = args
+        elif et == "left_down":
+            in_down = True
+            cur_travel = 0.0
+            cur_moves = 0
+            cur_pre = pre_up_moves
+        elif et == "left_up" and in_down:
+            in_down = False
+            canvas_strokes.append((cur_pre, cur_moves, cur_travel))
+            pre_up_moves = 0
+
+    for pre_m, drag_m, travel in canvas_strokes[-5:]:
+        assert pre_m >= 2, f"Expected >=2 pen-UP hover-wiggle moves before down, got {pre_m}"
+        assert drag_m >= 2, f"Expected >=2 active drag moves, got {drag_m}"
+        assert travel >= 5.0, f"Expected >=5px active drag travel to reset Podiums lastPos, got {travel:.1f}px"
