@@ -12,6 +12,7 @@ from PIL import Image
 from PySide6.QtCore import QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -27,6 +28,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from roart.app_icon import AppSettings, AppSettingsStore, create_custom_icon_shortcut
+from roart.library import LibraryItem, LibraryStore, compute_capture_bbox
 from roart.models import (
     PaintPlan,
     RenderConfig,
@@ -48,6 +51,7 @@ from roart.ui.widgets.controls import (
     StudioSlider,
     ToggleRow,
 )
+from roart.ui.widgets.library_panel import LibraryPanel
 from roart.ui.widgets.mini_hud import MiniHUD
 
 
@@ -349,7 +353,7 @@ class _ExecutionWorker(QThread):
     """Background worker executing DrawingExecutor plan or diagnostic test strokes."""
 
     progress_updated = Signal(object)
-    finished_ok = Signal(str)
+    finished_ok = Signal(str, str, int, float)  # state, message, stroke_count, elapsed_s
     failed = Signal(str)
 
     def __init__(
@@ -409,13 +413,15 @@ class _ExecutionWorker(QThread):
 
             state = getattr(res, "state", "finished")
             msg = getattr(res, "message", "")
+            s_cnt = int(getattr(res, "stroke_index", 0) or getattr(res, "total_strokes", 0))
+            el_s = float(getattr(res, "elapsed_s", 0.0))
             if state == "error":
                 self.failed.emit(msg or "실행 중 오류가 발생했습니다")
             elif state == "stopped":
-                self.finished_ok.emit(msg or "사용자에 의해 중단되었습니다")
+                self.finished_ok.emit("stopped", msg or "사용자에 의해 중단되었습니다", s_cnt, el_s)
             else:
                 default_msg = "테스트 획 진단이 완료되었습니다" if self._diagnostic_only else "드로잉이 완료되었습니다"
-                self.finished_ok.emit(msg or default_msg)
+                self.finished_ok.emit("finished", msg or default_msg, s_cnt, el_s)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -436,9 +442,13 @@ class MainWindow(QMainWindow):
         self.resize(1240, 800)
         self.setMinimumSize(1020, 680)
 
-        # Persistent profiles & active configurations (v3 defaults)
+        # Persistent profiles, library store, app preferences & active configurations
         self._store = ProfileStore()
         self._profiles, self._active_profile_name, self._timing = self._store.load_all()
+        self._library = LibraryStore()
+        self._app_settings_store = AppSettingsStore()
+        self._app_settings: AppSettings = self._app_settings_store.load()
+        self._exec_was_diagnostic: bool = False
         prof = self.active_profile()
 
         self._style_cfg = StyleConfig()  # fit_mode="contain", style_mode="original"
@@ -525,11 +535,15 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(14, 0, 14, 0)
         row.setSpacing(8)
 
-        # Custom 20x20 brand mark + RoArt wordmark
-        mark = QLabel(bar)
-        mark.setFixedSize(20, 20)
-        mark.setPixmap(load_brand_pixmap(20))
-        row.addWidget(mark)
+        # Clickable 20x20 brand mark (lets user change program photo/icon directly) + RoArt wordmark
+        self._brand_mark = QLabel(bar)
+        self._brand_mark.setFixedSize(22, 22)
+        self._brand_mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._brand_mark.setPixmap(load_brand_pixmap(20))
+        self._brand_mark.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._brand_mark.setToolTip("클릭하여 프로그램 사진(아이콘) 변경")
+        self._brand_mark.mousePressEvent = lambda _e: self._change_app_photo()  # type: ignore[method-assign]
+        row.addWidget(self._brand_mark)
 
         wordmark = QLabel("RoArt", bar)
         wordmark.setFont(make_ui_font(13, QFont.Weight.DemiBold))
@@ -606,11 +620,18 @@ class MainWindow(QMainWindow):
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(0)
 
-        self._tab_bar = _InspectorTabBar(["간편 모드", "전문가 설정"], parent=panel)
+        self._tab_bar = _InspectorTabBar(["간편 모드", "라이브러리", "전문가 설정"], parent=panel)
         col.addWidget(self._tab_bar)
+
+        self._library_panel = LibraryPanel(self._library)
+        self._library_panel.item_load_requested.connect(self._load_library_item)
+        self._library_panel.save_current_requested.connect(self._save_current_to_library)
+        self._library_panel.manual_capture_requested.connect(self._manual_capture_whiteboard)
+        self._library_panel.status_message.connect(self._flash_telemetry)
 
         self._stack = QStackedWidget(panel)
         self._stack.addWidget(self._wrap_scroll(self._build_tab_easy()))
+        self._stack.addWidget(self._wrap_scroll(self._library_panel))
         self._stack.addWidget(self._wrap_scroll(self._build_tab_expert()))
         col.addWidget(self._stack, 1)
 
@@ -730,6 +751,15 @@ class MainWindow(QMainWindow):
         )
         self._tog_live_feedback.toggled.connect(self._on_live_feedback_toggled)
         lay.addWidget(self._tog_live_feedback)
+
+        self._tog_auto_capture_easy = ToggleRow(
+            "완료 시 비율 맞춤 자동 스샷",
+            checked=self._app_settings.auto_capture_enabled,
+            subtitle="그림 종료 후 버튼 제외 비율 그대로 라이브러리에 저장",
+            parent=page,
+        )
+        self._tog_auto_capture_easy.toggled.connect(self._on_auto_capture_toggled)
+        lay.addWidget(self._tog_auto_capture_easy)
 
         # Custom draw_rect active status strip (shown only when profile.draw_rect is set)
         self._draw_rect_bar = QFrame(page)
@@ -996,6 +1026,61 @@ class MainWindow(QMainWindow):
         btn_restore.clicked.connect(self._restore_default_profile)
         btn_row.addWidget(btn_restore)
         lay.addLayout(btn_row)
+
+        # 앱 설정 · 자동 스샷 · 프로그램 사진 변경
+        lay.addWidget(SectionHeader("앱 설정 · 자동 스샷 · 아이콘", page))
+
+        self._tog_auto_capture_expert = ToggleRow(
+            "완료 시 비율 맞춤 자동 스샷 저장",
+            checked=self._app_settings.auto_capture_enabled,
+            subtitle="그린 비율 그대로 잘라 라이브러리와 폴더에 자동 저장",
+            parent=page,
+        )
+        self._tog_auto_capture_expert.toggled.connect(self._on_auto_capture_toggled)
+        lay.addWidget(self._tog_auto_capture_expert)
+
+        cap_dir_row = QHBoxLayout()
+        cap_dir_row.setSpacing(6)
+        btn_cap_dir = QPushButton("추가 저장 폴더", page)
+        btn_cap_dir.setProperty("variant", "subtle")
+        btn_cap_dir.setIcon(svg_icon("folder", "#C9CFD9", 13))
+        btn_cap_dir.setIconSize(QSize(13, 13))
+        btn_cap_dir.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_cap_dir.clicked.connect(self._choose_capture_export_dir)
+        cap_dir_row.addWidget(btn_cap_dir)
+
+        self._lbl_cap_dir = QLabel(self._format_capture_dir_label(), page)
+        self._lbl_cap_dir.setFont(make_mono_font(9))
+        self._lbl_cap_dir.setStyleSheet(f"color: {COLORS['text_muted']};")
+        self._lbl_cap_dir.setMinimumWidth(0)
+        self._lbl_cap_dir.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        cap_dir_row.addWidget(self._lbl_cap_dir, 1)
+        lay.addLayout(cap_dir_row)
+
+        icon_row = QHBoxLayout()
+        icon_row.setSpacing(6)
+        btn_icon_change = QPushButton("프로그램 사진 변경", page)
+        btn_icon_change.setProperty("variant", "subtle")
+        btn_icon_change.setIcon(svg_icon("image", "#D4D8E1", 13))
+        btn_icon_change.setIconSize(QSize(13, 13))
+        btn_icon_change.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_icon_change.clicked.connect(self._change_app_photo)
+        icon_row.addWidget(btn_icon_change, 1)
+
+        btn_icon_reset = QPushButton("기본 복원", page)
+        btn_icon_reset.setProperty("variant", "ghost")
+        btn_icon_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_icon_reset.clicked.connect(self._reset_app_photo)
+        icon_row.addWidget(btn_icon_reset)
+        lay.addLayout(icon_row)
+
+        btn_shortcut = QPushButton("바탕화면 커스텀 아이콘 바로가기 만들기", page)
+        btn_shortcut.setProperty("variant", "ghost")
+        btn_shortcut.setIcon(svg_icon("star", "#9097A6", 12))
+        btn_shortcut.setIconSize(QSize(12, 12))
+        btn_shortcut.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_shortcut.clicked.connect(self._create_desktop_icon_shortcut)
+        lay.addWidget(btn_shortcut)
 
         lay.addStretch(1)
         return page
@@ -1560,6 +1645,7 @@ class MainWindow(QMainWindow):
         self._begin_execution(diagnostic_only=False)
 
     def _begin_execution(self, diagnostic_only: bool) -> None:
+        self._exec_was_diagnostic = bool(diagnostic_only)
         self._status_ind.set_status("drawing", "테스트 중" if diagnostic_only else "그리는 중")
         self._start_hotkeys()
 
@@ -1629,11 +1715,250 @@ class MainWindow(QMainWindow):
     def _on_exec_progress(self, progress: Any) -> None:
         self._mini_hud.update_progress(progress)
 
-    def _on_exec_finished(self, message: str) -> None:
+    def _on_exec_finished(self, state: str, message: str, stroke_count: int, elapsed_s: float) -> None:
+        should_capture = (
+            state == "finished"
+            and not self._exec_was_diagnostic
+            and self._app_settings.auto_capture_enabled
+        )
+        if should_capture:
+            # Keep RoArt minimized & hide MiniHUD briefly so Roblox whiteboard is 100% unobstructed!
+            self._stop_hotkeys()
+            self._mini_hud.hide()
+            self._exec_worker = None
+            QTimer.singleShot(
+                260,
+                lambda: self._finalize_auto_capture(message, stroke_count, elapsed_s),
+            )
+            return
+
         self._cleanup_after_execution()
         self._status_ind.set_status("ready", "완료됨")
         self._telemetry_lbl.setText(message)
         QTimer.singleShot(2500, self._update_telemetry)
+
+    def _finalize_auto_capture(self, message: str, stroke_count: int, elapsed_s: float) -> None:
+        saved_item: LibraryItem | None = None
+        try:
+            saved_item = self._capture_whiteboard_now(
+                stroke_count=stroke_count,
+                elapsed_s=elapsed_s,
+            )
+        except Exception:
+            saved_item = None
+
+        self._cleanup_after_execution()
+        self._status_ind.set_status("ready", "완료됨")
+        if saved_item is not None:
+            self._telemetry_lbl.setText(
+                f"완료 · 비율 맞춤 스샷 자동 저장됨 ({saved_item.width}x{saved_item.height})"
+            )
+        else:
+            self._telemetry_lbl.setText(message)
+        QTimer.singleShot(3500, self._update_telemetry)
+
+    def _capture_whiteboard_now(
+        self,
+        stroke_count: int = 0,
+        elapsed_s: float = 0.0,
+    ) -> LibraryItem | None:
+        from roart.automation.win32_input import Win32InputBackend, capture_screen_rgb
+
+        prof = self.active_profile()
+        if prof.monitor_width > 0 and prof.monitor_height > 0:
+            scr_rect = (
+                int(prof.monitor_left),
+                int(prof.monitor_top),
+                int(prof.monitor_width),
+                int(prof.monitor_height),
+            )
+        else:
+            scr_rect = Win32InputBackend().screen_rect()
+
+        src_shape = (
+            (int(self._source_image.shape[0]), int(self._source_image.shape[1]))
+            if self._source_image is not None
+            else None
+        )
+        bbox = compute_capture_bbox(
+            profile=prof,
+            scr_rect=scr_rect,
+            render_cfg=self._render_cfg,
+            style_cfg=self._style_cfg,
+            source_shape=src_shape,
+        )
+        crop_rgb = capture_screen_rgb(bbox)
+        if crop_rgb is None or crop_rgb.size == 0:
+            return None
+
+        base_name = Path(self._source_name).stem if self._source_name else "화이트보드"
+        item = self._library.add_capture(
+            capture_rgb=crop_rgb,
+            title=f"{base_name}_완성",
+            stroke_count=stroke_count,
+            elapsed_s=elapsed_s,
+            style_mode=self._style_cfg.style_mode,
+            engine_mode=self._render_cfg.engine_mode,
+            quality_preset=self._render_cfg.quality_preset,
+            extra_export_dir=self._app_settings.auto_capture_dir or None,
+        )
+        self._library_panel.refresh()
+        return item
+
+    # ------------------------------------------------------------------
+    # Library, Auto-Screenshot & Program Photo/Icon Management
+    # ------------------------------------------------------------------
+    def _flash_telemetry(self, msg: str) -> None:
+        self._telemetry_lbl.setText(msg)
+        QTimer.singleShot(3000, self._update_telemetry)
+
+    def _format_capture_dir_label(self) -> str:
+        d = self._app_settings.auto_capture_dir.strip()
+        return d if d else "기본: ~/.roart/library/captures"
+
+    def _on_auto_capture_toggled(self, checked: bool) -> None:
+        self._app_settings.auto_capture_enabled = bool(checked)
+        self._app_settings_store.save(self._app_settings)
+        self._tog_auto_capture_easy.set_checked(checked, emit=False)
+        self._tog_auto_capture_expert.set_checked(checked, emit=False)
+
+    def _choose_capture_export_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "완성 스샷 추가 저장 폴더 선택",
+            self._app_settings.auto_capture_dir or str(Path.home() / "Pictures"),
+        )
+        if chosen:
+            self._app_settings.auto_capture_dir = chosen
+            self._app_settings_store.save(self._app_settings)
+            self._lbl_cap_dir.setText(self._format_capture_dir_label())
+            self._flash_telemetry(f"스샷 추가 저장 폴더 설정됨: {Path(chosen).name}")
+
+    def _save_current_to_library(self) -> None:
+        if self._source_image is None:
+            QMessageBox.information(self, "도안 없음", "먼저 이미지를 열어 주세요.")
+            return
+        default_title = Path(self._source_name).stem if self._source_name else "내_도안"
+        item = self._library.add_artwork(
+            self._source_image,
+            title=default_title,
+            style_mode=self._style_cfg.style_mode,
+            engine_mode=self._render_cfg.engine_mode,
+            quality_preset=self._render_cfg.quality_preset,
+        )
+        self._library_panel.set_active_kind("artwork")
+        self._library_panel.refresh()
+        self._flash_telemetry(f"현재 도안 '{item.title}' 라이브러리에 저장됨")
+
+    def _load_library_item(self, item: LibraryItem) -> None:
+        img_path = self._library.resolve_path(item)
+        if not img_path.is_file():
+            QMessageBox.warning(self, "파일 없음", f"이미지 파일을 찾을 수 없습니다:\n{img_path}")
+            return
+        if item.kind == "artwork":
+            self._syncing_controls = True
+            try:
+                self._style_cfg.style_mode = item.style_mode  # type: ignore[assignment]
+                self._render_cfg = RenderConfig.from_preset(
+                    item.quality_preset,  # type: ignore[arg-type]
+                    engine_mode=item.engine_mode,  # type: ignore[arg-type]
+                    min_brush_frac=self.active_profile().brush_min_diameter_frac,
+                )
+                self._render_cfg.use_bucket_bg = self.active_profile().use_bucket_bg
+                self._render_cfg.respect_safe_zones = self.active_profile().use_safe_zones
+                self._render_cfg.safe_inset_frame = self._tog_safe_inset.is_checked()
+            finally:
+                self._syncing_controls = False
+            self._sync_all_controls_from_state()
+        self.load_image_file(str(img_path))
+        self._source_name = item.title
+        if self._source_image is not None:
+            h, w = self._source_image.shape[:2]
+            self._file_lbl.setText(f"{item.title}  ·  {w}x{h}")
+        self._flash_telemetry(f"라이브러리에서 '{item.title}' 불러옴")
+
+    def _manual_capture_whiteboard(self) -> None:
+        if self._exec_worker is not None and self._exec_worker.isRunning():
+            return
+        self.showMinimized()
+        QTimer.singleShot(380, self._finish_manual_capture)
+
+    def _finish_manual_capture(self) -> None:
+        saved: LibraryItem | None = None
+        try:
+            saved = self._capture_whiteboard_now()
+        except Exception as exc:
+            saved = None
+            err = str(exc)
+        else:
+            err = ""
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if saved is not None:
+            self._library_panel.set_active_kind("capture")
+            self._tab_bar.set_current_index(1)
+            self._flash_telemetry(f"화이트보드 스샷 저장됨 ({saved.width}x{saved.height})")
+        elif err:
+            QMessageBox.warning(self, "스샷 오류", f"화면 캡처에 실패했습니다: {err}")
+
+    def _apply_live_app_icon(self) -> None:
+        new_icon = load_app_icon()
+        app = QApplication.instance()
+        if app is not None:
+            app.setWindowIcon(new_icon)  # type: ignore[attr-defined]
+        self.setWindowIcon(new_icon)
+        self._mini_hud.setWindowIcon(new_icon)
+        self._brand_mark.setPixmap(load_brand_pixmap(20))
+
+    def _change_app_photo(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "프로그램 사진(아이콘)으로 사용할 이미지 선택",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.ico)",
+        )
+        if not path:
+            return
+        try:
+            self._app_settings_store.install_custom_icon(path)
+            self._app_settings = self._app_settings_store.load()
+            self._apply_live_app_icon()
+            self._flash_telemetry(f"프로그램 사진(창·작업표시줄·로고)이 '{Path(path).name}'로 변경되었습니다")
+        except Exception as exc:
+            QMessageBox.warning(self, "아이콘 변경 실패", f"이미지를 적용할 수 없습니다:\n{exc}")
+
+    def _reset_app_photo(self) -> None:
+        self._app_settings_store.reset_custom_icon()
+        self._app_settings = self._app_settings_store.load()
+        self._apply_live_app_icon()
+        self._flash_telemetry("프로그램 사진이 기본 RoArt 아이콘으로 복원되었습니다")
+
+    def _create_desktop_icon_shortcut(self) -> None:
+        import sys as _sys
+
+        ico = self._app_settings_store.active_custom_icon_ico()
+        if ico is None:
+            QMessageBox.information(
+                self,
+                "커스텀 사진 필요",
+                "먼저 '프로그램 사진 변경'으로 원하는 사진을 선택해 주세요.",
+            )
+            return
+        target = Path(_sys.executable) if getattr(_sys, "frozen", False) else (Path.home() / "Desktop" / "RoArt.exe")
+        if not target.exists():
+            QMessageBox.information(
+                self,
+                "실행 파일 없음",
+                f"바로가기를 연결할 실행 파일을 찾지 못했습니다:\n{target}",
+            )
+            return
+        lnk = create_custom_icon_shortcut(target, ico)
+        if lnk is not None:
+            self._flash_telemetry(f"바탕화면 커스텀 아이콘 바로가기 생성됨: {lnk.name}")
+        else:
+            QMessageBox.warning(self, "바로가기 생성 실패", "바탕화면 바로가기를 만들지 못했습니다.")
 
     def _on_exec_failed(self, error_msg: str) -> None:
         self._cleanup_after_execution()

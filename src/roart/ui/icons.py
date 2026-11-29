@@ -132,6 +132,41 @@ _SVG_PATHS: dict[str, str] = {
         '<polygon points="5 5 14 12 5 19 5 5"/>'
         '<line x1="18" y1="5" x2="18" y2="19"/>'
     ),
+    "camera": (
+        '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>'
+        '<circle cx="12" cy="13" r="4"/>'
+    ),
+    "folder": (
+        '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>'
+    ),
+    "edit": (
+        '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>'
+        '<path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/>'
+    ),
+    "plus": (
+        '<line x1="12" y1="5" x2="12" y2="19"/>'
+        '<line x1="5" y1="12" x2="19" y2="12"/>'
+    ),
+    "search": (
+        '<circle cx="11" cy="11" r="7"/>'
+        '<line x1="21" y1="21" x2="16.65" y2="16.65"/>'
+    ),
+    "star": (
+        '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>'
+    ),
+    "star_filled": (
+        '<polygon fill="#EAB308" stroke="#EAB308" points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>'
+    ),
+    "download": (
+        '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>'
+        '<polyline points="7 10 12 15 17 10"/>'
+        '<line x1="12" y1="15" x2="12" y2="3"/>'
+    ),
+    "library": (
+        '<rect x="3" y="4" width="6" height="16" rx="1"/>'
+        '<rect x="11" y="4" width="4" height="16" rx="1"/>'
+        '<path d="M17 5l4 14"/>'
+    ),
 }
 
 _PIXMAP_CACHE: dict[tuple[str, str, int, float], QPixmap] = {}
@@ -210,9 +245,34 @@ def resolve_asset_path(filename: str) -> Path | None:
     return None
 
 
-def load_app_icon() -> QIcon:
-    """Load the custom RoArt window/application icon with crisp fallback."""
+def _custom_icon_paths() -> tuple[Path | None, Path | None]:
+    try:
+        from roart.app_icon import AppSettingsStore
+
+        store = AppSettingsStore()
+        return store.active_custom_icon_ico(), store.active_custom_icon_png()
+    except Exception:
+        return None, None
+
+
+def load_app_icon(config_dir: Path | None = None) -> QIcon:
+    """Load the user's custom RoArt photo/icon if installed, else bundled RoArt icon."""
     icon = QIcon()
+    if config_dir is not None:
+        from roart.app_icon import AppSettingsStore
+
+        st = AppSettingsStore(config_dir)
+        custom_ico, custom_png = st.active_custom_icon_ico(), st.active_custom_icon_png()
+    else:
+        custom_ico, custom_png = _custom_icon_paths()
+
+    if custom_png is not None and custom_png.is_file():
+        icon.addFile(str(custom_png))
+    if custom_ico is not None and custom_ico.is_file():
+        icon.addFile(str(custom_ico))
+    if not icon.isNull():
+        return icon
+
     ico_path = resolve_asset_path("roart.ico")
     png_path = resolve_asset_path("roart.png")
     if ico_path is not None:
@@ -224,9 +284,19 @@ def load_app_icon() -> QIcon:
     return svg_icon("app_mark", "#ECEEF2", 32)
 
 
-def load_brand_pixmap(size: int = 20, dpr: float = 2.0) -> QPixmap:
-    """Load a HiDPI-crisp square brand mark pixmap for the compact top bar."""
-    png_path = resolve_asset_path("roart.png")
+def load_brand_pixmap(size: int = 20, dpr: float = 2.0, config_dir: Path | None = None) -> QPixmap:
+    """Load a HiDPI-crisp square brand mark pixmap (custom user photo or bundled icon)."""
+    if config_dir is not None:
+        from roart.app_icon import AppSettingsStore
+
+        _, custom_png = (
+            AppSettingsStore(config_dir).active_custom_icon_ico(),
+            AppSettingsStore(config_dir).active_custom_icon_png(),
+        )
+    else:
+        _, custom_png = _custom_icon_paths()
+
+    png_path = custom_png if (custom_png is not None and custom_png.is_file()) else resolve_asset_path("roart.png")
     if png_path is not None:
         src = QPixmap(str(png_path))
         if not src.isNull():

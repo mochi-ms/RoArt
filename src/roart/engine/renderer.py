@@ -1286,7 +1286,7 @@ def _synthesize_vector_anime(
 
         diam_px = max(2, int(round(diam_frac * res)))
         rad = max(1.0, diam_px * 0.5)
-        row_step = max(1, int(round(diam_px * (0.64 if not is_finest else 0.56))))
+        row_step = max(1, int(round(diam_px * (0.58 if not is_finest else 0.52))))
         min_run = max(2, int(round(diam_px * 0.36))) if not is_finest else 1
 
         if not is_finest:
@@ -1537,7 +1537,7 @@ def _synthesize_precision_rle(
 
         diam_px = max(2, int(round(diam_frac * res)))
         rad = max(1.0, diam_px * 0.5)
-        row_step = max(1, int(round(diam_px * (0.64 if is_coarse else 0.56))))
+        row_step = max(1, int(round(diam_px * (0.58 if is_coarse else 0.52))))
         tier_thresh = base_thresh * (1.00 if t_idx == 0 else (0.88 if is_coarse else 0.62))
 
         if is_coarse:
