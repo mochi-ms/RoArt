@@ -100,7 +100,7 @@ class WhiteboardProfile:
     brush_min_value: int = 3
     brush_max_value: int = 60
     brush_min_diameter_frac: float = 0.0056
-    brush_max_diameter_frac: float = 0.1120
+    brush_max_diameter_frac: float = 0.0790
     hex_input: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.6455, 0.7431))
     hsv_square: NormalizedRect = field(
         default_factory=lambda: NormalizedRect(0.5537, 0.5573, 0.6426, 0.7066)
@@ -183,7 +183,7 @@ class WhiteboardProfile:
             brush_min_value=int(data.get("brush_min_value", 3)),
             brush_max_value=int(data.get("brush_max_value", 60)),
             brush_min_diameter_frac=float(data.get("brush_min_diameter_frac", 0.0056)),
-            brush_max_diameter_frac=float(data.get("brush_max_diameter_frac", 0.1120)),
+            brush_max_diameter_frac=float(data.get("brush_max_diameter_frac", 0.0790)),
             hex_input=NormalizedPoint.from_dict(data["hex_input"]),
             hsv_square=NormalizedRect.from_dict(data["hsv_square"]),
             hsv_hue_reversed=bool(data.get("hsv_hue_reversed", True)),
@@ -311,6 +311,7 @@ class RenderConfig:
     use_bucket_bg: bool = False
     respect_safe_zones: bool = True
     safe_inset_frame: bool = True  # Frame entire artwork strictly inside obstacle-free inner box by default
+    clean_light_bg: bool = True  # Auto-skip border-connected near-white studio backdrops on white canvas
 
     @classmethod
     def from_preset(

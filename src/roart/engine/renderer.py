@@ -185,13 +185,61 @@ def _compute_saliency_and_weights(
     if fmax > 0.05:
         feature_sal = np.clip(feature_sal / fmax, 0.0, 1.0)
 
-    saliency = np.clip(0.48 * edge_sal + 0.24 * detail_sal + 0.42 * feature_sal, 0.0, 1.0).astype(
+    saliency = np.clip(0.46 * edge_sal + 0.22 * detail_sal + 0.48 * feature_sal, 0.0, 1.0).astype(
         np.float32
     )
     weight_map = (
-        1.0 + max(0.0, float(edge_boost)) * saliency + 0.95 * feature_sal
+        1.0 + max(0.0, float(edge_boost)) * saliency + 1.15 * feature_sal
     ).astype(np.float32)
     return saliency, weight_map
+
+
+def _clean_near_white_backdrop(
+    styled_rgb: np.ndarray,
+    bg_rgb: tuple[int, int, int] = (255, 255, 255),
+) -> np.ndarray:
+    """Clean border-connected near-white studio backdrops (e.g. #EEF0F5) to pure canvas white.
+
+    Only affects large connected near-white regions (L >= 88.5, chroma <= 11.5) touching the
+    top or upper left/right borders — strictly preserves interior whites (shirts, collars,
+    pearls, teeth, eye highlights) and full-bleed colored backgrounds.
+    """
+    if min(bg_rgb) < 245:
+        return styled_rgb
+    h, w = styled_rgb.shape[:2]
+    lab = rgb_to_lab_f32(styled_rgb)
+    L = lab[:, :, 0]
+    chroma = np.sqrt(lab[:, :, 1] * lab[:, :, 1] + lab[:, :, 2] * lab[:, :, 2])
+    near_white = ((L >= 88.5) & (chroma <= 11.5)).astype(np.uint8)
+    if not np.any(near_white):
+        return styled_rgb
+
+    num_labels, comp_map, stats, _ = cv2.connectedComponentsWithStats(near_white, connectivity=4)
+    if num_labels <= 1:
+        return styled_rgb
+
+    # Seed ONLY from top border and upper 75% of left/right borders (never bottom-center shirts!)
+    upper_h = max(1, int(round(h * 0.75)))
+    seed_labels = set(np.unique(comp_map[0, :]).tolist())
+    seed_labels.update(np.unique(comp_map[:upper_h, 0]).tolist())
+    seed_labels.update(np.unique(comp_map[:upper_h, w - 1]).tolist())
+    seed_labels.discard(0)
+
+    min_area = int(round(0.04 * h * w))
+    bg_mask = np.zeros((h, w), dtype=bool)
+    for lbl in seed_labels:
+        if int(stats[lbl, cv2.CC_STAT_AREA]) >= min_area:
+            bg_mask |= comp_map == lbl
+
+    if not np.any(bg_mask):
+        return styled_rgb
+
+    # Soft 2px feather right along subject boundary so hair/shoulders transition naturally
+    mask_f = cv2.GaussianBlur(bg_mask.astype(np.float32), (0, 0), sigmaX=0.9)
+    mask_f = np.where(bg_mask, np.clip(mask_f * 1.15, 0.0, 1.0), 0.0)
+    bg_arr = np.array(bg_rgb, dtype=np.float32)[None, None, :]
+    out = styled_rgb.astype(np.float32) * (1.0 - mask_f[:, :, None]) + bg_arr * mask_f[:, :, None]
+    return np.ascontiguousarray(np.clip(np.round(out), 0, 255).astype(np.uint8))
 
 
 def _pick_dominant_bg_label(label_map: np.ndarray, num_colors: int) -> int:
@@ -709,6 +757,29 @@ def _synthesize_painterly(
         pass_name = f"1{t_idx}_tier_{t_idx}"
 
         tier_emitted = 0
+
+        # Lay down silhouette-safe solid base coat FIRST on coarse/mid tiers (before curved touches
+        # consume tier_cap) so textured hair, cheeks, and clothing never retain white pinholes!
+        if is_coarse and tier_cap >= 16:
+            up_cap = max(20, int(round(tier_cap * 0.55)))
+            up_strokes = _synthesize_underpaint_tier(
+                target_lab=target_lab,
+                palette_rgb=palette_rgb,
+                palette_lab=palette_lab,
+                fg_mask=fg_mask,
+                fg_dist=fg_dist,
+                safe_mask=safe_mask,
+                vcanvas=vcanvas,
+                diam_frac=diam_frac,
+                t_idx=t_idx,
+                tier_cap=up_cap,
+                tier_thresh=tier_thresh * 0.90,
+                pass_name=pass_name,
+            )
+            strokes.extend(up_strokes)
+            tier_emitted += len(up_strokes)
+            used_in_tiers += len(up_strokes)
+
         # Run 2 staggered grid sweeps on every tier (when grid_step >= 2) to eliminate portrait/edge gaps
         sweep_offsets = [(0, 0), (grid_step // 2, grid_step // 2)] if grid_step >= 2 else [(0, 0)]
 
@@ -854,26 +925,6 @@ def _synthesize_painterly(
                     )
                     tier_emitted += 1
                     used_in_tiers += 1
-
-        # Silhouette-safe solid underpainting pass for textured areas (curly hair, shaded clothes)
-        if is_coarse and tier_emitted < tier_cap:
-            up_strokes = _synthesize_underpaint_tier(
-                target_lab=target_lab,
-                palette_rgb=palette_rgb,
-                palette_lab=palette_lab,
-                fg_mask=fg_mask,
-                fg_dist=fg_dist,
-                safe_mask=safe_mask,
-                vcanvas=vcanvas,
-                diam_frac=diam_frac,
-                t_idx=t_idx,
-                tier_cap=max(12, tier_cap - tier_emitted),
-                tier_thresh=tier_thresh,
-                pass_name=pass_name,
-            )
-            strokes.extend(up_strokes)
-            tier_emitted += len(up_strokes)
-            used_in_tiers += len(up_strokes)
 
     # Pass 2: Dual-sweep High-Error Micro-Detail Residual Polish using all remaining stroke budget
     polish_budget = max(0, paint_budget - len(strokes))
@@ -2186,6 +2237,13 @@ def build_paint_plan(
 
     _report_progress(progress_cb, 0.05, "Applying Photo-to-Art style...")
     styled_rgb = apply_style(source_rgb, style_cfg, res)
+    if (
+        render_cfg.clean_light_bg
+        and not render_cfg.use_bucket_bg
+        and render_cfg.engine_mode != "fast_sketch"
+        and min(style_cfg.bg_fill_rgb) >= 245
+    ):
+        styled_rgb = _clean_near_white_backdrop(styled_rgb, bg_rgb=style_cfg.bg_fill_rgb)
     target_lab = rgb_to_lab_f32(styled_rgb)
 
     # Clean structural base for lineart/sketch extraction (avoids double-tracing pre-baked sketch/anime ink)

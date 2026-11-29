@@ -33,7 +33,7 @@ def default_podiums_profile() -> WhiteboardProfile:
         brush_min_value=3,
         brush_max_value=60,
         brush_min_diameter_frac=0.0056,
-        brush_max_diameter_frac=0.1120,
+        brush_max_diameter_frac=0.0790,
         hex_input=NormalizedPoint(0.6455, 0.7431),
         hsv_square=NormalizedRect(0.5537, 0.5573, 0.6426, 0.7066),
         hsv_hue_reversed=True,
@@ -126,6 +126,9 @@ class ProfileStore:
                 if schema_v < 7 and "Podiums" in name:
                     if abs(prof.brush_min_diameter_frac - 0.0065) < 0.0005:
                         prof.brush_min_diameter_frac = 0.0056
+                if schema_v < 8 and "Podiums" in name:
+                    if abs(prof.brush_max_diameter_frac - 0.1120) < 0.005:
+                        prof.brush_max_diameter_frac = 0.0790
                 profiles[name] = prof
             active_name = raw.get("active_profile", active_name)
             if active_name not in profiles:
@@ -144,7 +147,7 @@ class ProfileStore:
     ) -> None:
         self.config_dir.mkdir(parents=True, exist_ok=True)
         payload = {
-            "schema_version": 7,
+            "schema_version": 8,
             "active_profile": active_name,
             "timing": timing.to_dict(),
             "profiles": {name: p.to_dict() for name, p in profiles.items()},

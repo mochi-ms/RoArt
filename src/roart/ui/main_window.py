@@ -930,7 +930,13 @@ class MainWindow(QMainWindow):
             subtitle="주요 경계선에 정밀 마무리 선 추가",
             parent=page,
         )
-        for tog in (self._tog_bucket, self._tog_safe, self._tog_lineart_pass):
+        self._tog_clean_light_bg = ToggleRow(
+            "밝은 배경 자동 생략",
+            checked=True,
+            subtitle="연회색·미백 스튜디오 배경을 생략해 속도와 인물 디테일 강화",
+            parent=page,
+        )
+        for tog in (self._tog_bucket, self._tog_safe, self._tog_lineart_pass, self._tog_clean_light_bg):
             tog.toggled.connect(self._on_engine_param_changed)
             lay.addWidget(tog)
 
@@ -1202,6 +1208,7 @@ class MainWindow(QMainWindow):
             self._tog_bucket.set_checked(self._render_cfg.use_bucket_bg)
             self._tog_safe.set_checked(self._render_cfg.respect_safe_zones)
             self._tog_lineart_pass.set_checked(self._render_cfg.add_lineart_pass)
+            self._tog_clean_light_bg.set_checked(self._render_cfg.clean_light_bg)
 
             # Expert tab: timing & profile
             self._seg_color_mode.set_value(prof.color_mode)
@@ -1383,6 +1390,7 @@ class MainWindow(QMainWindow):
         fresh.respect_safe_zones = self._render_cfg.respect_safe_zones
         fresh.safe_inset_frame = self._render_cfg.safe_inset_frame
         fresh.add_lineart_pass = self._render_cfg.add_lineart_pass
+        fresh.clean_light_bg = self._render_cfg.clean_light_bg
         self._render_cfg = fresh
         self._sync_all_controls_from_state()
         self._schedule_render()
@@ -1425,6 +1433,7 @@ class MainWindow(QMainWindow):
         self._render_cfg.use_bucket_bg = self._tog_bucket.is_checked()
         self._render_cfg.respect_safe_zones = self._tog_safe.is_checked()
         self._render_cfg.add_lineart_pass = self._tog_lineart_pass.is_checked()
+        self._render_cfg.clean_light_bg = self._tog_clean_light_bg.is_checked()
 
         prof = self.active_profile()
         prof.use_bucket_bg = self._render_cfg.use_bucket_bg
@@ -1758,8 +1767,8 @@ class MainWindow(QMainWindow):
                 bbox=bbox,
                 output_dir=self._library.videos_dir,
                 title_stem=stem,
-                fps=10.0,
-                max_width=1024,
+                fps=8.0,
+                max_width=860,
                 extra_export_dir=self._app_settings.auto_record_dir or None,
             )
             self._recorder = rec
@@ -1822,12 +1831,14 @@ class MainWindow(QMainWindow):
                 rgb = progress.get("current_color_rgb", (255, 255, 255)) or (255, 255, 255)
                 p_txt = str(progress.get("current_pass", "") or "")
                 st = str(progress.get("state", "running") or "running")
+                msg_txt = str(progress.get("message", "") or "")
             else:
                 s_idx = int(getattr(progress, "stroke_index", 0) or 0)
                 s_tot = int(getattr(progress, "total_strokes", 0) or 0)
                 rgb = getattr(progress, "current_color_rgb", (255, 255, 255)) or (255, 255, 255)
                 p_txt = str(getattr(progress, "current_pass", "") or "")
                 st = str(getattr(progress, "state", "running") or "running")
+                msg_txt = str(getattr(progress, "message", "") or "")
             hex_c = f"#{int(rgb[0]):02X}{int(rgb[1]):02X}{int(rgb[2]):02X}"
             # Convert Korean pass string (e.g. "브러시 3 · #AABBCC") to clean ASCII for video footer
             brush_ascii = ""
@@ -1836,7 +1847,8 @@ class MainWindow(QMainWindow):
                 brush_ascii = f"Brush {parts}" if parts else "Brush"
             elif "채우기" in p_txt:
                 brush_ascii = "Bucket"
-            self._recorder.update_status(s_idx, s_tot, brush_ascii, hex_c, st)
+            rec_state = "switching" if msg_txt == "switching" else ("drawing" if st == "running" else st)
+            self._recorder.update_status(s_idx, s_tot, brush_ascii, hex_c, rec_state)
 
     def _on_exec_finished(self, state: str, message: str, stroke_count: int, elapsed_s: float) -> None:
         should_capture = (

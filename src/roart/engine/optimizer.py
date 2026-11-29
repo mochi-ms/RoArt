@@ -436,10 +436,8 @@ def _stage_rank_for_pass(pass_name: str, is_bucket: bool) -> int:
         return 75
     if "lineart" in low or "outline" in low or "ink" in low or "contour" in low:
         return 85
-    if "painterly_polish" in low:
-        return 50
-    # Keep RLE/region fine detail & vertical gap-fill in the SAME stage (grouped by brush_tier_idx)
-    # so we never switch through the entire 64-color palette twice for the exact same brush size!
+    # Keep RLE/region/painterly fine detail & residual polish in the SAME stage (grouped by
+    # brush_tier_idx) so we never switch through the entire 64-color palette twice for Brush 3!
     return 20
 
 
@@ -715,55 +713,83 @@ def estimate_draw_time(
     prev_was_bucket: bool | None = None
 
     step_px = max(1.0, float(timing.drag_step_px))
+    frame_ms = 1000.0 / max(24, int(timing.target_fps))
+    eff_down_ms = max(float(timing.down_dwell_ms), frame_ms)
+    eff_after_up_ms = max(float(timing.after_up_ms), float(timing.min_safe_release_ms()))
+    # Include real hover-wiggle settle + double-confirmed LeftUp overhead observed on live Roblox
     per_stroke_fixed = (
-        float(timing.move_settle_ms)
-        + float(timing.down_dwell_ms)
+        max(float(timing.move_settle_ms), 26.0)
+        + eff_down_ms
         + float(timing.end_dwell_ms)
-        + float(timing.after_up_ms)
+        + eff_after_up_ms
     )
+    # Real closed-loop Hex/HSV color switch includes double-click/paste/verify + canvas return glide
+    eff_color_switch_ms = max(float(timing.color_change_ms) + 460.0, 520.0)
+    eff_brush_switch_ms = max(float(timing.brush_change_ms) + 260.0, 360.0)
+    prev_end_px: tuple[float, float] | None = None
 
     for stroke in strokes:
+        left_canvas = False
         if stroke.color_rgb != prev_color:
             color_switches += 1
-            total_ms += float(timing.color_change_ms)
+            total_ms += eff_color_switch_ms
             prev_color = stroke.color_rgb
+            left_canvas = True
 
         if stroke.is_bucket_fill:
             total_ms += (
-                float(timing.brush_change_ms)
+                eff_brush_switch_ms
                 + float(timing.move_settle_ms)
-                + float(timing.down_dwell_ms)
-                + float(timing.after_up_ms)
+                + eff_down_ms
+                + eff_after_up_ms
             )
             prev_was_bucket = True
+            prev_end_px = None
             continue
 
         if prev_was_bucket is True:
-            total_ms += float(timing.brush_change_ms)
+            total_ms += eff_brush_switch_ms
             prev_was_bucket = False
+            left_canvas = True
 
         brush_key = round(float(stroke.brush_diameter_frac), 4)
         if brush_key != prev_brush:
             brush_switches += 1
-            total_ms += float(timing.brush_change_ms)
+            total_ms += eff_brush_switch_ms
             prev_brush = brush_key
+            left_canvas = True
 
         total_ms += per_stroke_fixed
 
         pts = stroke.points
+        if not left_canvas and prev_end_px is not None and pts:
+            jump_px = math.hypot(
+                pts[0][0] * canvas_px - prev_end_px[0],
+                pts[0][1] * canvas_px - prev_end_px[1],
+            )
+            if jump_px > 60.0:
+                total_ms += 28.0
+            elif jump_px > 18.0:
+                total_ms += 14.0
+
         if len(pts) <= 1:
-            steps = 1
+            drag_ms = frame_ms + 15.0
         else:
             dist_px = 0.0
             for i in range(1, len(pts)):
                 dx = (pts[i][0] - pts[i - 1][0]) * canvas_px
                 dy = (pts[i][1] - pts[i - 1][1]) * canvas_px
                 dist_px += math.hypot(dx, dy)
-            if dist_px < float(timing.min_drag_for_dot_px):
-                steps = 1
+            steps = max(1, int(math.ceil(dist_px / step_px)))
+            drag_ms = steps * float(timing.drag_step_ms)
+            if dist_px < 5.0 or steps < 2:
+                # Account for full-frame 4px anti-drop micro-tick on short dots
+                drag_ms += frame_ms + 15.0
             else:
-                steps = max(1, int(math.ceil(dist_px / step_px)))
+                drag_ms = max(drag_ms, 20.0)
 
-        total_ms += steps * float(timing.drag_step_ms)
+        if pts:
+            prev_end_px = (pts[-1][0] * canvas_px, pts[-1][1] * canvas_px)
+        total_ms += drag_ms
 
     return total_ms / 1000.0, color_switches, brush_switches

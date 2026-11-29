@@ -810,33 +810,34 @@ class DrawingExecutor:
         move_settle_ms: float,
         hold_ms: float,
         after_up_ms: float,
+        fast_mode: bool = False,
     ) -> None:
         """True tight double-click at exact (x, y) with zero mouse movement between click 1 and 2."""
         self._glide_pen_up(
             x,
             y,
-            steps=3,
-            step_ms=10.0,
-            settle_ms=max(move_settle_ms, 28.0),
+            steps=2 if fast_mode else 3,
+            step_ms=8.0 if fast_mode else 10.0,
+            settle_ms=max(move_settle_ms, 20.0 if fast_mode else 28.0),
             hover_wiggle=True,
             wiggle_axis="x",
             wiggle_px=1,
         )
         if self._stop_event.is_set():
             return
-        h = max(20.0, hold_ms)
+        h = max(18.0 if fast_mode else 20.0, hold_ms)
         self._press_down()
         try:
             self.backend.sleep_ms(h)
         finally:
-            self._release_up(45.0, confirm_extra_up=False)
+            self._release_up(36.0 if fast_mode else 45.0, confirm_extra_up=False)
         if self._stop_event.is_set():
             return
         self._press_down()
         try:
             self.backend.sleep_ms(h)
         finally:
-            self._release_up(max(after_up_ms, 85.0), confirm_extra_up=True)
+            self._release_up(max(after_up_ms, 56.0 if fast_mode else 85.0), confirm_extra_up=True)
 
     def _drag_select_box(
         self,
@@ -898,8 +899,9 @@ class DrawingExecutor:
                 hx,
                 hy,
                 move_settle_ms=timing.move_settle_ms,
-                hold_ms=max(20.0, down_dwell_ms),
+                hold_ms=max(18.0 if fast_clear else 20.0, down_dwell_ms),
                 after_up_ms=max(focus_wait_ms, release_ms),
+                fast_mode=fast_clear,
             )
         elif select_mode == "drag_select":
             half_span = max(12, int(round(scr_w * 0.011)))
@@ -926,9 +928,17 @@ class DrawingExecutor:
         r, g, b = color_rgb
         hex_str = f"#{r:02X}{g:02X}{b:02X}" if include_hash else f"{r:02X}{g:02X}{b:02X}"
         self.backend.paste_text_and_enter(
-            hex_str, settle_ms=22.0, use_unicode_typing=use_unicode_typing, fast_clear=fast_clear
+            hex_str,
+            settle_ms=14.0 if fast_clear else 22.0,
+            use_unicode_typing=use_unicode_typing,
+            fast_clear=fast_clear,
         )
-        self.backend.sleep_ms(max(timing.color_change_ms, release_ms, 90.0))
+        post_wait = (
+            max(timing.color_change_ms * 0.60, release_ms, 55.0)
+            if fast_clear
+            else max(timing.color_change_ms, release_ms, 90.0)
+        )
+        self.backend.sleep_ms(post_wait)
 
     def _poll_color_swatch_rgb(
         self,
@@ -1102,7 +1112,7 @@ class DrawingExecutor:
                 down_dwell_ms=down_dwell_ms,
                 release_ms=release_ms,
                 include_hash=prefer_hash,
-                focus_wait_ms=80.0,
+                focus_wait_ms=56.0,
                 use_unicode_typing=False,
                 select_mode="drag_select" if prefer_drag else "double_click",
                 fast_clear=True,
@@ -1357,9 +1367,9 @@ class DrawingExecutor:
                 self._glide_pen_up(
                     start_x,
                     start_y,
-                    steps=5 if from_outside else 3,
-                    step_ms=11.0 if from_outside else 8.5,
-                    settle_ms=max(timing.move_settle_ms, 36.0 if from_outside else 24.0),
+                    steps=3 if from_outside else 2,
+                    step_ms=8.5 if from_outside else 7.0,
+                    settle_ms=max(timing.move_settle_ms, 26.0 if from_outside else 18.0),
                     hover_wiggle=True,
                     clamp_bounds=(cx0, cy0, cx0 + cw, cy0 + ch),
                 )
@@ -1766,7 +1776,21 @@ class DrawingExecutor:
                     )
                     needs_color = current_color != stroke.color_rgb
                     if (needs_tool or needs_brush or needs_color) and idx > 0:
-                        self._release_up(60.0, confirm_extra_up=True)
+                        self._release_up(42.0, confirm_extra_up=True)
+                    if needs_brush or needs_color:
+                        self._emit(
+                            on_progress,
+                            ExecutionProgress(
+                                stroke_index=idx,
+                                total_strokes=total_strokes,
+                                elapsed_s=active_elapsed_s(),
+                                remaining_s=estimate_remaining_s(idx),
+                                current_color_rgb=last_color,
+                                current_pass=last_pass,
+                                state="running",
+                                message="switching",
+                            ),
+                        )
 
                     # 1. Tool switch
                     desired_tool: Literal["pencil", "bucket"] = (

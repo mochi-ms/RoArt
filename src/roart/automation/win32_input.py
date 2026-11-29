@@ -536,31 +536,37 @@ class Win32InputBackend(InputBackend):
 
         try:
             # 2. Select all & wipe existing text:
-            #    fast_clear=True (Attempt 1 after double-click): Ctrl+A + 2x Backspace (200ms faster!)
-            #    fast_clear=False (retry fallback): Ctrl+A + 8x Backspace + 4x Extended Delete
-            self._send_ctrl_combo(VK_A, hold_ms=26.0)
-            self.sleep_ms(max(settle_ms, 26.0))
-            n_back = 2 if fast_clear else 8
-            n_del = 0 if fast_clear else 4
-            for _ in range(n_back):
-                self._tap_vk(VK_BACK, hold_ms=12.0)
-                self.sleep_ms(8.0)
-            for _ in range(n_del):
-                self._tap_vk(VK_DELETE, hold_ms=12.0)
-                self.sleep_ms(8.0)
-            self.sleep_ms(max(settle_ms, 22.0))
+            #    fast_clear=True (Attempt 1 after double-click): tight 60fps-safe Ctrl+A + 2x BS
+            #    fast_clear=False (retry fallback): full Ctrl+A + 8x Backspace + 4x Extended Delete
+            if fast_clear:
+                self._send_ctrl_combo(VK_A, hold_ms=18.0)
+                self.sleep_ms(max(settle_ms, 18.0))
+                for _ in range(2):
+                    self._tap_vk(VK_BACK, hold_ms=10.0)
+                    self.sleep_ms(6.0)
+                self.sleep_ms(max(settle_ms, 14.0))
+            else:
+                self._send_ctrl_combo(VK_A, hold_ms=26.0)
+                self.sleep_ms(max(settle_ms, 26.0))
+                for _ in range(8):
+                    self._tap_vk(VK_BACK, hold_ms=12.0)
+                    self.sleep_ms(8.0)
+                for _ in range(4):
+                    self._tap_vk(VK_DELETE, hold_ms=12.0)
+                    self.sleep_ms(8.0)
+                self.sleep_ms(max(settle_ms, 22.0))
 
             # 3. Paste via LControl+V (bypasses Korean IME '한') or Unicode fallback, then Enter
             if use_unicode_typing or not clipboard_written:
                 self._type_unicode_fallback(text)
                 self.sleep_ms(max(settle_ms, 35.0))
             else:
-                self._send_ctrl_combo(VK_V, hold_ms=30.0)
-                # Keep clipboard intact long enough for 60fps Roblox to read Ctrl+V cleanly
-                self.sleep_ms(max(settle_ms, 90.0))
+                self._send_ctrl_combo(VK_V, hold_ms=22.0 if fast_clear else 30.0)
+                # Keep clipboard intact for >= 3 full 60fps frames (55ms fast / 90ms retry)
+                self.sleep_ms(max(settle_ms, 55.0 if fast_clear else 90.0))
 
-            self._tap_vk(VK_RETURN, hold_ms=28.0)
-            self.sleep_ms(max(settle_ms, 60.0))
+            self._tap_vk(VK_RETURN, hold_ms=20.0 if fast_clear else 28.0)
+            self.sleep_ms(max(settle_ms, 36.0 if fast_clear else 60.0))
         finally:
             if clipboard_written and saved_text is not None:
                 if self._open_clipboard_retry():

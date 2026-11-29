@@ -93,8 +93,10 @@ def test_safe_inset_frame_has_zero_clipping_and_high_fidelity() -> None:
 
     plan = build_paint_plan(src, StyleConfig(), render_cfg, profile, timing)
     assert plan.stats.clipped_strokes == 0
-    assert plan.stats.ssim_score >= 0.80
-    assert plan.stats.estimated_seconds < 300.0
+    assert plan.stats.ssim_score >= 0.85
+    assert plan.stats.estimated_seconds < 480.0
+    # Painterly Brush 3 tier & polish are unified in Stage 20 so color switches stay lean
+    assert plan.stats.color_switches <= 165
 
 
 def test_podiums_reversed_hsv_mapping_accuracy() -> None:
@@ -215,3 +217,24 @@ def test_exact_hard_edged_brush_width_and_solid_textured_hair_underpainting() ->
     white_holes = (box.min(axis=2) > 245) & inner_hair
     hole_pct = 100.0 * float(white_holes.sum()) / float(max(1, inner_hair.sum()))
     assert hole_pct < 1.5, f"Textured curly hair still had {hole_pct:.2f}% white holes!"
+
+
+def test_clean_near_white_backdrop_preserves_interior_shirts_and_landscapes() -> None:
+    """Verify border-connected light studio backdrops snap to white without harming interior whites or landscapes."""
+    from roart.engine.renderer import _clean_near_white_backdrop
+
+    # 1. Studio portrait with off-white (#EEF0F5) backdrop, blue jacket, and bottom white blouse (#EFEFF2)
+    portrait = np.full((200, 200, 3), (238, 240, 245), dtype=np.uint8)
+    portrait[120:200, 20:180] = (90, 145, 215)  # blue jacket touching bottom
+    portrait[140:200, 70:130] = (236, 234, 232)  # inner white blouse touching bottom border only
+    portrait[40:125, 65:135] = (65, 50, 42)  # head/hair
+    cleaned = _clean_near_white_backdrop(portrait)
+    # Outer top-left studio backdrop cleaned to pure white
+    assert tuple(int(c) for c in cleaned[10, 10]) == (255, 255, 255)
+    # Interior blouse (enclosed on left/top/right by blue jacket) strictly preserved!
+    assert tuple(int(c) for c in cleaned[170, 100]) == (236, 234, 232)
+
+    # 2. Full-bleed colored landscape must be 100% untouched
+    land = _make_rich_test_image(200)
+    cleaned_land = _clean_near_white_backdrop(land)
+    assert np.array_equal(land, cleaned_land)

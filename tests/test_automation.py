@@ -139,7 +139,7 @@ def test_closed_loop_brush_and_color_auto_retry() -> None:
         Stroke(
             points=[(0.35, 0.45), (0.65, 0.45)],
             color_rgb=(225, 55, 65),
-            brush_diameter_frac=0.059,  # ~50% of 0.0065..0.1120
+            brush_diameter_frac=0.0423,  # ~50% of 0.0056..0.0790
             brush_tier_idx=0,
         )
     ])
