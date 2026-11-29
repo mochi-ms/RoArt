@@ -363,6 +363,182 @@ class _VirtualCanvas:
         return True
 
 
+def _chaikin_smooth_polyline(
+    pts: list[tuple[float, float]],
+    iterations: int = 1,
+) -> list[tuple[float, float]]:
+    """Gentle endpoint-preserving Chaikin corner smoothing to turn stair-stepped pixels into silky pen curves."""
+    cur = list(pts)
+    for _ in range(max(1, iterations)):
+        if len(cur) < 3:
+            break
+        nxt: list[tuple[float, float]] = [cur[0]]
+        for i in range(len(cur) - 1):
+            x0, y0 = cur[i]
+            x1, y1 = cur[i + 1]
+            if i > 0:
+                nxt.append((0.75 * x0 + 0.25 * x1, 0.75 * y0 + 0.25 * y1))
+            if i < len(cur) - 2:
+                nxt.append((0.25 * x0 + 0.75 * x1, 0.25 * y0 + 0.75 * y1))
+        nxt.append(cur[-1])
+        cur = nxt
+    return cur
+
+
+def _endpoint_tangent(
+    pts: list[tuple[float, float]],
+    at_end: bool,
+    lookback_arc: float = 0.016,
+) -> tuple[float, float]:
+    """Compute outward-pointing unit tangent vector at start or end of a polyline."""
+    if len(pts) < 2:
+        return (0.0, 0.0)
+    if at_end:
+        ax, ay = pts[-1]
+        acc = 0.0
+        px, py = ax, ay
+        ref_x, ref_y = pts[-2]
+        for i in range(len(pts) - 2, -1, -1):
+            cx, cy = pts[i]
+            acc += math.hypot(px - cx, py - cy)
+            ref_x, ref_y = cx, cy
+            px, py = cx, cy
+            if acc >= lookback_arc:
+                break
+        dx, dy = ax - ref_x, ay - ref_y
+    else:
+        ax, ay = pts[0]
+        acc = 0.0
+        px, py = ax, ay
+        ref_x, ref_y = pts[1]
+        for i in range(1, len(pts)):
+            cx, cy = pts[i]
+            acc += math.hypot(cx - px, cy - py)
+            ref_x, ref_y = cx, cy
+            px, py = cx, cy
+            if acc >= lookback_arc:
+                break
+        dx, dy = ax - ref_x, ay - ref_y
+    norm = math.hypot(dx, dy)
+    if norm < 1e-6:
+        return (0.0, 0.0)
+    return (dx / norm, dy / norm)
+
+
+def _stitch_and_smooth_polylines(
+    polylines: list[list[tuple[float, float]]],
+    res: int,
+    max_gap_norm: float = 0.016,
+    min_cos: float = 0.45,
+    bridge_mask: np.ndarray | None = None,
+    min_arc_norm: float = 0.018,
+    simplify_eps: float = 0.0018,
+    max_merged_arc: float = 0.55,
+) -> list[list[tuple[float, float]]]:
+    """Merge fragmented contour stubs into long, confident artist pen sweeps (eliminates hairy '털선').
+
+    Two open curves are merged ONLY when their endpoints are within `max_gap_norm`, their tangents
+    align smoothly (`cos >= min_cos`), and (when provided) the bridged midpoint sits on `bridge_mask`.
+    """
+    chains: list[list[tuple[float, float]]] = [list(p) for p in polylines if len(p) >= 2]
+    if not chains:
+        return []
+
+    def _arc(p: list[tuple[float, float]]) -> float:
+        return sum(math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]) for i in range(1, len(p)))
+
+    arcs = [_arc(c) for c in chains]
+    active = [True] * len(chains)
+    scale_c = float(max(1, res - 1))
+
+    # Iteratively stitch smoothly aligned endpoints (longest anchors first)
+    order = sorted(range(len(chains)), key=lambda i: arcs[i], reverse=True)
+    for i in order:
+        if not active[i]:
+            continue
+        merged_any = True
+        while merged_any and arcs[i] < max_merged_arc:
+            merged_any = False
+            ci = chains[i]
+            # Do not stitch closed loops
+            if math.hypot(ci[0][0] - ci[-1][0], ci[0][1] - ci[-1][1]) < 0.008 and arcs[i] > 0.04:
+                break
+            tan_i_end = _endpoint_tangent(ci, at_end=True)
+            tan_i_start = _endpoint_tangent(ci, at_end=False)
+
+            best_j = -1
+            best_mode = 0  # 0: i_end->j_start, 1: i_end->j_end(rev j), 2: j_end->i_start, 3: j_start(rev j)->i_start
+            best_score = 1e9
+
+            for j in range(len(chains)):
+                if j == i or not active[j]:
+                    continue
+                if arcs[i] + arcs[j] > max_merged_arc:
+                    continue
+                cj = chains[j]
+                if math.hypot(cj[0][0] - cj[-1][0], cj[0][1] - cj[-1][1]) < 0.008 and arcs[j] > 0.04:
+                    continue
+
+                candidates = (
+                    (0, ci[-1], cj[0], tan_i_end, _endpoint_tangent(cj, at_end=False)),
+                    (1, ci[-1], cj[-1], tan_i_end, _endpoint_tangent(cj, at_end=True)),
+                    (2, ci[0], cj[-1], tan_i_start, _endpoint_tangent(cj, at_end=True)),
+                    (3, ci[0], cj[0], tan_i_start, _endpoint_tangent(cj, at_end=False)),
+                )
+                for mode, pa, pb, ta, tb_out in candidates:
+                    gap = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+                    if gap > max_gap_norm:
+                        continue
+                    # Continuation requires ta (outward from A) aligned with -tb_out (inward into B)
+                    cos_t = ta[0] * (-tb_out[0]) + ta[1] * (-tb_out[1])
+                    if cos_t < min_cos:
+                        continue
+                    if gap > 0.0025:
+                        gx, gy = (pb[0] - pa[0]) / gap, (pb[1] - pa[1]) / gap
+                        if (ta[0] * gx + ta[1] * gy) < 0.30 or ((-tb_out[0]) * gx + (-tb_out[1]) * gy) < 0.30:
+                            continue
+                        if bridge_mask is not None:
+                            mx = max(0, min(res - 1, int(round(0.5 * (pa[0] + pb[0]) * scale_c))))
+                            my = max(0, min(res - 1, int(round(0.5 * (pa[1] + pb[1]) * scale_c))))
+                            if not bridge_mask[my, mx]:
+                                continue
+                    score = gap - 0.006 * cos_t
+                    if score < best_score:
+                        best_score = score
+                        best_j = j
+                        best_mode = mode
+
+            if best_j >= 0:
+                cj = chains[best_j]
+                if best_mode == 0:
+                    chains[i] = ci + cj
+                elif best_mode == 1:
+                    chains[i] = ci + list(reversed(cj))
+                elif best_mode == 2:
+                    chains[i] = cj + ci
+                else:
+                    chains[i] = list(reversed(cj)) + ci
+                arcs[i] = _arc(chains[i])
+                active[best_j] = False
+                merged_any = True
+
+    out: list[tuple[float, list[tuple[float, float]]]] = []
+    for i, ok in enumerate(active):
+        if not ok:
+            continue
+        sm = _chaikin_smooth_polyline(chains[i], iterations=1)
+        simp = simplify_polyline(sm, epsilon=simplify_eps)
+        if len(simp) < 2:
+            continue
+        a = _arc(simp)
+        if a < min_arc_norm:
+            continue
+        out.append((a, simp))
+
+    out.sort(key=lambda item: item[0], reverse=True)
+    return [p for _, p in out]
+
+
 def _extract_contour_polylines(
     edge_binary: np.ndarray,
     res: int,
@@ -541,11 +717,28 @@ def _extract_lineart_strokes(
         edge_bin,
         res=res,
         safe_mask=safe_mask,
+        min_arc_norm=min_arc_norm * 0.70,
+        simplify_eps=simplify_eps * 0.85,
+    )
+    bridge_dil = cv2.dilate(edge_bin, np.ones((5, 5), dtype=np.uint8), iterations=1) > 0
+    stitched_polys = _stitch_and_smooth_polylines(
+        [pts for _, pts in polylines],
+        res=res,
+        max_gap_norm=0.017,
+        min_cos=0.42,
+        bridge_mask=bridge_dil,
         min_arc_norm=min_arc_norm,
         simplify_eps=simplify_eps,
     )
+    stitched_scored = [
+        (
+            sum(math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]) for i in range(1, len(p))),
+            p,
+        )
+        for p in stitched_polys
+    ]
     kept_polys, occ_out = _deduplicate_lineart_by_occupancy(
-        polylines,
+        stitched_scored,
         res=res,
         diam_px=diam_px,
         max_strokes=max_strokes,
@@ -1556,12 +1749,14 @@ def _trace_anime_ink_strokes(
                     best_sc = sc
                     best_pt = (nx, ny, ux, uy)
 
-            # Bridge 1px AA gap along current direction if immediate neighbors stopped
+            # Bridge 1-2px AA gap along current direction so smooth curves never break into choppy stubs
             if best_pt is None and (dx != 0.0 or dy != 0.0):
-                gx2 = int(round(cx + dx * 2.0))
-                gy2 = int(round(cy + dy * 2.0))
-                if 0 <= gx2 < res and 0 <= gy2 < res and not visited[gy2, gx2] and ink_mask[gy2, gx2]:
-                    best_pt = (gx2, gy2, dx, dy)
+                for step_g in (2.0, 3.0):
+                    gx2 = int(round(cx + dx * step_g))
+                    gy2 = int(round(cy + dy * step_g))
+                    if 0 <= gx2 < res and 0 <= gy2 < res and not visited[gy2, gx2] and ink_mask[gy2, gx2]:
+                        best_pt = (gx2, gy2, dx, dy)
+                        break
 
             if best_pt is None:
                 break
@@ -1571,26 +1766,27 @@ def _trace_anime_ink_strokes(
             if dx == 0.0 and dy == 0.0:
                 dx, dy = ux, uy
             else:
-                ndx = 0.65 * dx + 0.35 * ux
-                ndy = 0.65 * dy + 0.35 * uy
+                ndx = 0.72 * dx + 0.28 * ux
+                ndy = 0.72 * dy + 0.28 * uy
                 nrm = math.hypot(ndx, ndy)
                 if nrm > 1e-5:
                     dx, dy = ndx / nrm, ndy / nrm
             cx, cy = nx, ny
         return chain
 
-    raw_chains: list[tuple[float, list[tuple[int, int]]]] = []
+    raw_chains_norm: list[list[tuple[float, float]]] = []
     for idx in order:
         sy = int(ys[idx])
         sx = int(xs[idx])
         if visited[sy, sx]:
             continue
         visited[sy, sx] = 1
-        fwd = _walk(sy, sx, 0.0, 0.0, max_steps=16)
+        # Trace long, confident flowing curves (up to ~110px) instead of choppy 16px '털선' stubs!
+        fwd = _walk(sy, sx, 0.0, 0.0, max_steps=56)
         if fwd:
             fx, fy = fwd[0][0] - sx, fwd[0][1] - sy
             fn = math.hypot(fx, fy)
-            bwd = _walk(sy, sx, -fx / fn, -fy / fn, max_steps=16) if fn > 1e-5 else []
+            bwd = _walk(sy, sx, -fx / fn, -fy / fn, max_steps=56) if fn > 1e-5 else []
         else:
             bwd = []
         bwd.reverse()
@@ -1600,22 +1796,51 @@ def _trace_anime_ink_strokes(
             visited[max(0, py_g - 1) : min(res, py_g + 2), max(0, px_g - 1) : min(res, px_g + 2)] = 1
         if len(full) < 4:
             continue
-        arr = np.asarray(full, dtype=np.int32)
-        sc = float(len(full)) * float(np.mean(bh[arr[:, 1], arr[:, 0]]))
-        raw_chains.append((sc, full))
+        raw_chains_norm.append([(float(x) * inv_scale, float(y) * inv_scale) for x, y in full])
 
-    raw_chains.sort(key=lambda item: item[0], reverse=True)
+    # Stitch smoothly aligned ink pieces + gentle Chaikin smoothing so lineart looks clean & pro!
+    ink_bridge = cv2.dilate(ink_mask.astype(np.uint8), np.ones((5, 5), dtype=np.uint8), iterations=1) > 0
+    stitched_norm = _stitch_and_smooth_polylines(
+        raw_chains_norm,
+        res=res,
+        max_gap_norm=0.016,
+        min_cos=0.46,
+        bridge_mask=ink_bridge,
+        min_arc_norm=0.014,
+        simplify_eps=0.0017,
+        max_merged_arc=0.34,
+    )
+
+    scored_chains: list[tuple[float, list[tuple[float, float]], np.ndarray]] = []
+    for simp in stitched_norm:
+        pts_f = np.asarray(simp, dtype=np.float32) * float(res - 1)
+        # Densify sample indices along the smoothed polyline for exact local ink color sampling
+        sample_pts: list[tuple[int, int]] = []
+        for k in range(len(pts_f) - 1):
+            x0, y0 = float(pts_f[k, 0]), float(pts_f[k, 1])
+            x1, y1 = float(pts_f[k + 1, 0]), float(pts_f[k + 1, 1])
+            seg = max(1, int(math.ceil(math.hypot(x1 - x0, y1 - y0) / 1.5)))
+            for s_i in range(seg + 1):
+                t = s_i / float(seg)
+                ix = max(0, min(res - 1, int(round(x0 + (x1 - x0) * t))))
+                iy = max(0, min(res - 1, int(round(y0 + (y1 - y0) * t))))
+                sample_pts.append((ix, iy))
+        if len(sample_pts) < 4:
+            continue
+        arr_i = np.asarray(sample_pts, dtype=np.int32)
+        mean_bh = float(np.mean(bh[arr_i[:, 1], arr_i[:, 0]]))
+        # Drop tiny low-contrast furry flecks while preserving crisp short eye/mouth ink marks
+        if len(sample_pts) < 7 and mean_bh < 18.0:
+            continue
+        sc = float(len(sample_pts)) * mean_bh
+        scored_chains.append((sc, simp, arr_i))
+
+    scored_chains.sort(key=lambda item: item[0], reverse=True)
     accepted: list[Stroke] = []
 
-    for _, pts_i in raw_chains:
+    for _, simp, arr_i in scored_chains:
         if len(accepted) >= max_strokes:
             break
-        norm_pts = [(float(x) * inv_scale, float(y) * inv_scale) for x, y in pts_i]
-        simp = simplify_polyline(norm_pts, epsilon=0.0014)
-        if len(simp) < 2:
-            continue
-
-        arr_i = np.asarray(pts_i, dtype=np.int32)
         ix_all = arr_i[:, 0]
         iy_all = arr_i[:, 1]
 
@@ -1657,11 +1882,11 @@ def _trace_anime_ink_strokes(
             min_rel_gain=0.0015,
             min_abs_gain=0.25,
         )
-        # Centerline-aware anime rescue: if the true ink ridge is still clearly washed out on vcanvas,
-        # accept slight 3px brush overhang over adjacent white/pastel so thin arm/chin/eye ink survives!
+        # Centerline-aware anime rescue: if >=25% of a long ink curve is still clearly washed out on
+        # vcanvas (e.g. thin arm/chin/eye ink over pastel skin), commit cleanly so outlines never drop!
         if not committed:
-            cur_c_l = float(np.mean(vcanvas.canvas_lab[iy_all, ix_all, 0]))
-            if med_bh >= 12.5 and med_src_l < 72.0 and (cur_c_l - ink_l) >= 13.0:
+            cur_c_l_p75 = float(np.percentile(vcanvas.canvas_lab[iy_all, ix_all, 0], 75))
+            if med_bh >= 12.5 and med_src_l < 72.0 and (cur_c_l_p75 - ink_l) >= 13.0:
                 committed = vcanvas.try_commit_stroke(
                     pts_px,
                     diam_px=diam_px,
@@ -2738,6 +2963,480 @@ def _synthesize_fast_sketch(
     return strokes, palette_used
 
 
+def _build_artist_part_map(
+    styled_rgb: np.ndarray,
+    target_lab: np.ndarray,
+    saliency: np.ndarray,
+    fg_mask: np.ndarray,
+    content_box: tuple[int, int, int, int],
+    is_anime_art: bool = False,
+) -> tuple[np.ndarray, dict[int, str]]:
+    """Segment the artwork into natural human-artist drawing parts (fast, <15ms, zero ML deps).
+
+    On portraits & anime characters (skin face detected in upper-middle foreground):
+      - bg          : outer border-connected background wash (if full-bleed)
+      - skin        : face & neck skin base
+      - hair        : upper/side non-skin hair mass
+      - clothes_0..2: lower torso/outfit/arms/props clustered top-to-bottom in 5D (Lab + XY)
+      - eye_left    : left eye/eyebrow core strictly inside inner face oval
+      - eye_right   : right eye/eyebrow core strictly inside inner face oval
+      - mouth_nose  : nose & lips core strictly inside inner lower face oval
+
+    On multi-character / non-skin artworks (e.g. Chiikawa trio, Doraemon, landscapes):
+      - Separates distinct disconnected silhouettes left-to-right (part_0, part_1, ...) OR
+        splits into 4-6 contiguous 5D (Lab + XY) spatial macro-parts ordered top-to-bottom!
+    """
+    res = styled_rgb.shape[0]
+    part_map = np.zeros((res, res), dtype=np.uint8)
+    id_to_tag: dict[int, str] = {0: "bg"}
+
+    bx0, by0, bx1, by1 = content_box
+    bw = max(1, bx1 - bx0 + 1)
+    bh = max(1, by1 - by0 + 1)
+
+    ys_fg, xs_fg = np.nonzero(fg_mask)
+    if xs_fg.size < 64:
+        return part_map, id_to_tag
+
+    fg_x0, fg_x1 = int(xs_fg.min()), int(xs_fg.max())
+    fg_y0, fg_y1 = int(ys_fg.min()), int(ys_fg.max())
+    fg_w = max(1, fg_x1 - fg_x0 + 1)
+    fg_h = max(1, fg_y1 - fg_y0 + 1)
+
+    L = target_lab[:, :, 0]
+    a = target_lab[:, :, 1]
+    b = target_lab[:, :, 2]
+    chroma = np.sqrt(a * a + b * b)
+
+    # 1. Detect outer low-saliency backdrop (only when artwork fills border, e.g. outdoor/studio bg)
+    bg_mask = np.zeros((res, res), dtype=bool)
+    grad_l = cv2.Sobel(cv2.GaussianBlur(L, (5, 5), 1.0), cv2.CV_32F, 1, 0, ksize=3)
+    grad_y = cv2.Sobel(cv2.GaussianBlur(L, (5, 5), 1.0), cv2.CV_32F, 0, 1, ksize=3)
+    gmag = np.sqrt(grad_l * grad_l + grad_y * grad_y)
+    # Border-connected smooth regions with low saliency become "bg"
+    smooth_bg = fg_mask & (saliency < 0.28) & (gmag < 12.0)
+    if np.count_nonzero(smooth_bg) >= int(0.08 * bw * bh):
+        n_cc, cc_map, cc_stats, _ = cv2.connectedComponentsWithStats(smooth_bg.astype(np.uint8), connectivity=4)
+        if n_cc > 1:
+            border_lbls = set(np.unique(cc_map[by0 : min(res, by0 + 4), bx0 : bx1 + 1]).tolist())
+            border_lbls.update(np.unique(cc_map[by0 : by0 + int(bh * 0.65), bx0 : min(res, bx0 + 4)]).tolist())
+            border_lbls.update(np.unique(cc_map[by0 : by0 + int(bh * 0.65), max(0, bx1 - 3) : bx1 + 1]).tolist())
+            border_lbls.discard(0)
+            for lbl in border_lbls:
+                if int(cc_stats[lbl, cv2.CC_STAT_AREA]) >= int(0.03 * bw * bh):
+                    bg_mask |= cc_map == lbl
+
+    subj_mask = fg_mask & (~bg_mask)
+    if np.count_nonzero(subj_mask) < 64:
+        subj_mask = fg_mask.copy()
+        bg_mask[:] = False
+
+    # 2. Check for cleanly separated multiple characters (e.g. 2-4 cute characters side-by-side)
+    subj_dil = cv2.dilate(subj_mask.astype(np.uint8), np.ones((5, 5), dtype=np.uint8), iterations=1)
+    n_sub, sub_cc, sub_stats, _ = cv2.connectedComponentsWithStats(subj_dil, connectivity=8)
+    big_chars: list[tuple[int, int, int]] = []
+    subj_area = max(1, int(np.count_nonzero(subj_mask)))
+    for lbl in range(1, n_sub):
+        area = int(sub_stats[lbl, cv2.CC_STAT_AREA])
+        if area >= max(120, int(0.09 * subj_area)):
+            cx_c = int(sub_stats[lbl, cv2.CC_STAT_LEFT] + sub_stats[lbl, cv2.CC_STAT_WIDTH] // 2)
+            big_chars.append((cx_c, lbl, area))
+    if 2 <= len(big_chars) <= 4:
+        # Sort distinct characters left-to-right so RoArt finishes Character 1 -> Character 2 -> Character 3!
+        big_chars.sort(key=lambda item: item[0])
+        for rank_i, (_, lbl, _) in enumerate(big_chars):
+            pid = 10 + rank_i
+            tag = f"part_{rank_i}"
+            id_to_tag[pid] = tag
+            part_map[subj_mask & (sub_cc == lbl)] = pid
+        # Assign tiny leftover foreground fragments to closest character centroid
+        unassigned = subj_mask & (part_map == 0)
+        if np.any(unassigned):
+            uy, ux = np.nonzero(unassigned)
+            best_ids = np.full(uy.size, 10, dtype=np.uint8)
+            best_d = np.full(uy.size, 1e12, dtype=np.float32)
+            for rank_i, (_, lbl, _) in enumerate(big_chars):
+                cx_c = float(sub_stats[lbl, cv2.CC_STAT_LEFT] + sub_stats[lbl, cv2.CC_STAT_WIDTH] * 0.5)
+                cy_c = float(sub_stats[lbl, cv2.CC_STAT_TOP] + sub_stats[lbl, cv2.CC_STAT_HEIGHT] * 0.5)
+                d2 = (ux - cx_c) ** 2 + (uy - cy_c) ** 2
+                closer = d2 < best_d
+                best_d[closer] = d2[closer]
+                best_ids[closer] = 10 + rank_i
+            part_map[uy, ux] = best_ids
+        return part_map, id_to_tag
+
+    # 3. Portrait / Anime Character Face & Facial-Feature Detection (LAB skin + inner face oval!)
+    # Covers realistic skin tones AND pale pinkish anime skin while excluding gray/white/vivid clothes
+    skin_cand = (
+        subj_mask
+        & (L >= 46.0)
+        & (L <= 97.5)
+        & (a >= 1.5)
+        & (a <= 28.0)
+        & (b >= -3.5)
+        & (b <= 30.0)
+        & (chroma <= 42.0)
+        & ((a + 0.45 * np.maximum(0.0, b)) >= 3.2)
+    )
+    # Search for primary face inside upper-middle foreground band
+    upper_zone = np.zeros((res, res), dtype=bool)
+    uz_y0 = max(0, fg_y0 + int(round(fg_h * 0.04)))
+    uz_y1 = min(res, fg_y0 + int(round(fg_h * 0.70)))
+    uz_x0 = max(0, fg_x0 + int(round(fg_w * 0.10)))
+    uz_x1 = min(res, fg_x0 + int(round(fg_w * 0.90)))
+    upper_zone[uz_y0:uz_y1, uz_x0:uz_x1] = True
+
+    face_seed = skin_cand & upper_zone
+    face_seed_u8 = cv2.morphologyEx(face_seed.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8))
+    n_sk, sk_cc, sk_stats, sk_cent = cv2.connectedComponentsWithStats(face_seed_u8, connectivity=8)
+
+    best_face_lbl = -1
+    best_face_score = -1.0
+    for lbl in range(1, n_sk):
+        area = int(sk_stats[lbl, cv2.CC_STAT_AREA])
+        if area < max(140, int(0.018 * subj_area)):
+            continue
+        fw_c = max(1, int(sk_stats[lbl, cv2.CC_STAT_WIDTH]))
+        fh_c = max(1, int(sk_stats[lbl, cv2.CC_STAT_HEIGHT]))
+        aspect = fw_c / float(fh_c)
+        if aspect < 0.38 or aspect > 2.45:
+            continue
+        cx_c, cy_c = float(sk_cent[lbl][0]), float(sk_cent[lbl][1])
+        # Prefer centered upper-middle compact face blob surrounded by high-saliency eyes/mouth
+        fx_a = int(sk_stats[lbl, cv2.CC_STAT_LEFT])
+        fy_a = int(sk_stats[lbl, cv2.CC_STAT_TOP])
+        sal_mean = float(np.mean(saliency[fy_a : fy_a + fh_c, fx_a : fx_a + fw_c]))
+        center_pen = abs((cx_c - (fg_x0 + 0.5 * fg_w)) / float(fg_w))
+        top_bonus = 1.0 - 0.55 * max(0.0, (cy_c - (fg_y0 + 0.35 * fg_h)) / float(fg_h))
+        sc = float(area) * (0.65 + 0.85 * sal_mean) * max(0.35, 1.0 - 0.7 * center_pen) * max(0.4, top_bonus)
+        if sc > best_face_score:
+            best_face_score = sc
+            best_face_lbl = lbl
+
+    if best_face_lbl > 0:
+        fx0 = int(sk_stats[best_face_lbl, cv2.CC_STAT_LEFT])
+        fy0 = int(sk_stats[best_face_lbl, cv2.CC_STAT_TOP])
+        fw_f = max(12, int(sk_stats[best_face_lbl, cv2.CC_STAT_WIDTH]))
+        fh_f = max(12, int(sk_stats[best_face_lbl, cv2.CC_STAT_HEIGHT]))
+        fx1 = min(res - 1, fx0 + fw_f - 1)
+        fy1 = min(res - 1, fy0 + fh_f - 1)
+        cx_f = float(sk_cent[best_face_lbl][0])
+        cy_f = float(sk_cent[best_face_lbl][1])
+
+        face_skin_pixels = (sk_cc == best_face_lbl) & skin_cand
+        if np.count_nonzero(face_skin_pixels) >= 20:
+            skin_med_lab = np.median(target_lab[face_skin_pixels], axis=0)
+        else:
+            skin_med_lab = np.array([78.0, 10.0, 10.0], dtype=np.float32)
+
+        # Assign core anatomical tags:
+        # 1 = skin, 2 = hair, 3..5 = lower clothes/body parts, 8 = eye_left, 9 = eye_right, 10 = mouth_nose
+        id_to_tag[1] = "skin"
+        id_to_tag[2] = "hair"
+        id_to_tag[8] = "eye_left"
+        id_to_tag[9] = "eye_right"
+        id_to_tag[10] = "mouth_nose"
+
+        # Skin region (face + neck/hands skin)
+        part_map[skin_cand] = 1
+
+        # Hair region: non-skin foreground above & around the face box (up to slightly below chin)
+        hair_y_lim = min(res, fy1 + max(8, int(round(fg_h * 0.08))))
+        hair_zone = np.zeros((res, res), dtype=bool)
+        hair_zone[max(0, fg_y0) : hair_y_lim, :] = True
+        part_map[subj_mask & (~skin_cand) & hair_zone] = 2
+
+        # Lower body / clothes / arms / props (below chin): cluster into 1-3 clean top-to-bottom parts!
+        lower_mask = subj_mask & (part_map == 0)
+        ly, lx = np.nonzero(lower_mask)
+        if lx.size >= 40:
+            k_low = 3 if lx.size >= int(0.28 * subj_area) else (2 if lx.size >= int(0.10 * subj_area) else 1)
+            if k_low == 1:
+                id_to_tag[3] = "clothes_0"
+                part_map[ly, lx] = 3
+            else:
+                # Subsample up to 4000 pixels for fast 5D (Lab + spatial XY) K-Means
+                step_k = max(1, lx.size // 3500)
+                sy_k, sx_k = ly[::step_k], lx[::step_k]
+                feat = np.column_stack(
+                    [
+                        target_lab[sy_k, sx_k, 0] * 0.70,
+                        target_lab[sy_k, sx_k, 1] * 0.90,
+                        target_lab[sy_k, sx_k, 2] * 0.90,
+                        (sx_k / float(res)) * 55.0,
+                        (sy_k / float(res)) * 75.0,
+                    ]
+                ).astype(np.float32)
+                criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 14, 1.0)
+                _, _, centers = cv2.kmeans(feat, k_low, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
+                # Assign all lower pixels to nearest 5D center
+                all_feat = np.column_stack(
+                    [
+                        target_lab[ly, lx, 0] * 0.70,
+                        target_lab[ly, lx, 1] * 0.90,
+                        target_lab[ly, lx, 2] * 0.90,
+                        (lx / float(res)) * 55.0,
+                        (ly / float(res)) * 75.0,
+                    ]
+                ).astype(np.float32)
+                d2 = np.sum((all_feat[:, None, :] - centers[None, :, :]) ** 2, axis=2)
+                lbls_low = np.argmin(d2, axis=1)
+                # Order lower clothes parts top-to-bottom (then left-to-right)
+                c_order = sorted(range(k_low), key=lambda ci: (float(centers[ci, 4]), float(centers[ci, 3])))
+                for rank_i, ci in enumerate(c_order):
+                    pid = 3 + rank_i
+                    id_to_tag[pid] = f"clothes_{rank_i}"
+                    sel = lbls_low == ci
+                    part_map[ly[sel], lx[sel]] = pid
+
+        # Inner face oval for dedicated Eyes & Nose/Mouth (strictly inside face so bangs stay in Hair!)
+        yy, xx = np.ogrid[0:res, 0:res]
+        rx_in = max(8.0, fw_f * 0.44)
+        ry_in = max(8.0, fh_f * 0.46)
+        inner_oval = (((xx - cx_f) / rx_in) ** 2 + ((yy - cy_f) / ry_in) ** 2) <= 1.0
+        # Also require pixels inside face bbox + slightly padded
+        face_pad_box = np.zeros((res, res), dtype=bool)
+        face_pad_box[max(0, fy0 - 3) : min(res, fy1 + 4), max(0, fx0 - 3) : min(res, fx1 + 4)] = True
+        in_face_core = inner_oval & face_pad_box & subj_mask
+
+        skin_diff = np.sqrt(np.sum((target_lab - skin_med_lab[None, None, :]) ** 2, axis=2))
+        feat_raw = in_face_core & ((skin_diff >= (14.5 if is_anime_art else 16.0)) | (saliency >= 0.62))
+        # Expand slightly (+3px) inside face oval to include eye whites, eyelid folds, and lip edges cleanly
+        feat_mask = (cv2.dilate(feat_raw.astype(np.uint8), np.ones((5, 5), dtype=np.uint8)) > 0) & in_face_core
+        eye_split_y = cy_f + fh_f * 0.11
+
+        eye_left_mask = feat_mask & (yy < eye_split_y) & (xx <= cx_f)
+        eye_right_mask = feat_mask & (yy < eye_split_y) & (xx > cx_f)
+        mouth_mask = feat_mask & (yy >= eye_split_y)
+
+        part_map[eye_left_mask] = 8
+        part_map[eye_right_mask] = 9
+        part_map[mouth_mask] = 10
+        return part_map, id_to_tag
+
+    # 4. General / Non-Skin Artwork (Doraemon, landscapes, animals, objects):
+    #    Fast 5D (Lab + XY) spatial K-Means into 4-6 contiguous regions ordered top-to-bottom!
+    sy, sx = np.nonzero(subj_mask)
+    k_gen = 5 if sx.size >= 3000 else (3 if sx.size >= 600 else 1)
+    if k_gen == 1:
+        id_to_tag[10] = "part_0"
+        part_map[sy, sx] = 10
+        return part_map, id_to_tag
+
+    step_g = max(1, sx.size // 4000)
+    gy_s, gx_s = sy[::step_g], sx[::step_g]
+    feat = np.column_stack(
+        [
+            target_lab[gy_s, gx_s, 0] * 0.70,
+            target_lab[gy_s, gx_s, 1] * 0.85,
+            target_lab[gy_s, gx_s, 2] * 0.85,
+            (gx_s / float(res)) * 60.0,
+            (gy_s / float(res)) * 75.0,
+        ]
+    ).astype(np.float32)
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 14, 1.0)
+    _, _, centers = cv2.kmeans(feat, k_gen, None, criteria, 2, cv2.KMEANS_PP_CENTERS)
+    all_feat = np.column_stack(
+        [
+            target_lab[sy, sx, 0] * 0.70,
+            target_lab[sy, sx, 1] * 0.85,
+            target_lab[sy, sx, 2] * 0.85,
+            (sx / float(res)) * 60.0,
+            (sy / float(res)) * 75.0,
+        ]
+    ).astype(np.float32)
+    d2 = np.sum((all_feat[:, None, :] - centers[None, :, :]) ** 2, axis=2)
+    lbls = np.argmin(d2, axis=1)
+    c_order = sorted(range(k_gen), key=lambda ci: (float(centers[ci, 4]), float(centers[ci, 3])))
+    for rank_i, ci in enumerate(c_order):
+        pid = 10 + rank_i
+        id_to_tag[pid] = f"part_{rank_i}"
+        sel = lbls == ci
+        part_map[sy[sel], sx[sel]] = pid
+
+    return part_map, id_to_tag
+
+
+def _annotate_strokes_artist_parts(
+    strokes: list[Stroke],
+    part_map: np.ndarray,
+    id_to_tag: dict[int, str],
+) -> list[Stroke]:
+    """Assign each stroke its semantic artist `region_tag` via majority vote along stroke points."""
+    res = part_map.shape[0]
+    scale = float(max(1, res - 1))
+    facial_ids = {8, 9, 10}
+    out: list[Stroke] = []
+
+    for s in strokes:
+        if s.is_bucket_fill or not s.points:
+            out.append(s)
+            continue
+        if s.region_tag:
+            out.append(s)
+            continue
+
+        votes: list[int] = []
+        pts = s.points
+        if len(pts) == 1:
+            ix = max(0, min(res - 1, int(round(pts[0][0] * scale))))
+            iy = max(0, min(res - 1, int(round(pts[0][1] * scale))))
+            votes.append(int(part_map[iy, ix]))
+        else:
+            for k in range(len(pts) - 1):
+                x0, y0 = pts[k]
+                x1, y1 = pts[k + 1]
+                seg_n = max(1, min(8, int(math.ceil(math.hypot(x1 - x0, y1 - y0) * 60.0))))
+                for m in range(seg_n + 1):
+                    t = m / float(seg_n)
+                    ix = max(0, min(res - 1, int(round((x0 + (x1 - x0) * t) * scale))))
+                    iy = max(0, min(res - 1, int(round((y0 + (y1 - y0) * t) * scale))))
+                    votes.append(int(part_map[iy, ix]))
+
+        if not votes:
+            tag = "bg"
+        else:
+            # Give short fine strokes touching eyes/mouth priority so ZERO eye strokes leak into hair/skin!
+            face_votes = [v for v in votes if v in facial_ids]
+            if face_votes and (len(face_votes) / float(len(votes))) >= 0.38:
+                chosen_id = max(set(face_votes), key=face_votes.count)
+            else:
+                non_bg = [v for v in votes if v != 0]
+                pool = non_bg if (non_bg and len(non_bg) >= 0.30 * len(votes)) else votes
+                chosen_id = max(set(pool), key=pool.count)
+            tag = id_to_tag.get(chosen_id, "bg")
+
+        out.append(
+            Stroke(
+                points=s.points,
+                color_rgb=s.color_rgb,
+                brush_diameter_frac=s.brush_diameter_frac,
+                brush_tier_idx=s.brush_tier_idx,
+                is_bucket_fill=s.is_bucket_fill,
+                pass_name=s.pass_name,
+                region_tag=tag,
+            )
+        )
+    return out
+
+
+def _synthesize_under_sketch(
+    clean_line_rgb: np.ndarray,
+    vcanvas: _VirtualCanvas,
+    safe_mask: np.ndarray,
+    fine_diam_frac: float,
+    fine_tier_idx: int,
+    max_strokes: int = 52,
+    is_anime_art: bool = False,
+    part_map: np.ndarray | None = None,
+) -> list[Stroke]:
+    """Synthesize a clean, flowing, artist-style rough pencil sketch (Stage 0) BEFORE color fills.
+
+    - On anime illustrations: traces ONLY genuine structural ink lines (head, hair, face, eyes,
+      clothes, props) — NEVER pastel background clouds — stitched into long silky sweeps!
+    - On portraits/photos: traces subject silhouette & primary facial/clothing landmarks strictly
+      inside covered foreground pixels (`erode(painted_mask)`), so 100% of every light sketch
+      stroke is covered by real paint fills (ZERO gray halos and ZERO SSIM loss!).
+    """
+    if max_strokes <= 0:
+        return []
+    res = clean_line_rgb.shape[0]
+    diam_px = max(2, int(round(fine_diam_frac * res)))
+
+    # Exact mask of pixels that subsequent real strokes will paint over (eroded 1px inward so zero halo!)
+    bg_arr = np.array(vcanvas.bg_rgb, dtype=np.int16).reshape(1, 1, 3)
+    painted = np.max(np.abs(vcanvas.canvas_rgb.astype(np.int16) - bg_arr), axis=2) >= 8
+    covered_safe = cv2.erode(painted.astype(np.uint8), np.ones((3, 3), dtype=np.uint8), iterations=1) > 0
+    if np.count_nonzero(covered_safe) < 120:
+        return []
+
+    # Exclude soft outer background washes from the rough sketch so only the real subject is sketched!
+    if part_map is not None and np.count_nonzero(part_map > 0) >= 120:
+        subj_covered = covered_safe & (part_map > 0)
+        if np.count_nonzero(subj_covered) < 120:
+            subj_covered = covered_safe
+    else:
+        subj_covered = covered_safe
+
+    if is_anime_art:
+        # Anime artists sketch the real dark character lineart (not faint background clouds!)
+        lab_l = rgb_to_lab_f32(clean_line_rgb)[:, :, 0]
+        bh5 = cv2.morphologyEx(lab_l, cv2.MORPH_BLACKHAT, np.ones((5, 5), dtype=np.uint8))
+        bh7 = cv2.morphologyEx(lab_l, cv2.MORPH_BLACKHAT, np.ones((7, 7), dtype=np.uint8))
+        bh = np.maximum(bh5, bh7)
+        dil_h = cv2.dilate(bh, np.ones((1, 3), dtype=np.uint8))
+        dil_v = cv2.dilate(bh, np.ones((3, 1), dtype=np.uint8))
+        is_peak = (bh >= dil_h - 0.5) | (bh >= dil_v - 0.5)
+        edge_bin = (((bh >= 15.0) & (lab_l < 66.0) & is_peak)).astype(np.uint8) * 255
+    else:
+        gray = cv2.cvtColor(clean_line_rgb, cv2.COLOR_RGB2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 1.0)
+        fg_vals = blur[subj_covered]
+        med = float(np.median(fg_vals)) if fg_vals.size >= 64 else 128.0
+        med = min(160.0, max(55.0, med))
+        low_t = max(36, int(round(med * 0.68)))
+        high_t = max(low_t + 40, int(round(med * 1.48)))
+        canny = cv2.Canny(blur, low_t, high_t)
+        # Clean subject outer silhouette (excluding rectangular outer canvas border)
+        sil_edge = cv2.morphologyEx(
+            subj_covered.astype(np.uint8) * 255, cv2.MORPH_GRADIENT, np.ones((3, 3), dtype=np.uint8)
+        )
+        sil_edge[:3, :] = 0
+        sil_edge[-3:, :] = 0
+        sil_edge[:, :3] = 0
+        sil_edge[:, -3:] = 0
+        edge_bin = cv2.bitwise_or(canny, sil_edge)
+
+    # Strictly mask inside covered painted subject & outside SafeZones -> ZERO stray gray marks!
+    edge_bin[~subj_covered] = 0
+    if safe_mask is not None:
+        edge_bin[safe_mask] = 0
+
+    raw_polys = _extract_contour_polylines(
+        edge_bin,
+        res=res,
+        safe_mask=safe_mask,
+        min_arc_norm=0.022,
+        simplify_eps=0.0024,
+    )
+    bridge_dil = cv2.dilate(edge_bin, np.ones((5, 5), dtype=np.uint8), iterations=1) > 0
+    stitched = _stitch_and_smooth_polylines(
+        [pts for _, pts in raw_polys],
+        res=res,
+        max_gap_norm=0.024,
+        min_cos=0.38,
+        bridge_mask=bridge_dil & subj_covered,
+        min_arc_norm=0.042,  # Long confident sweeping sketch lines ONLY (ZERO choppy '털선'!)
+        simplify_eps=0.0026,
+        max_merged_arc=0.58,
+    )
+    scored = [
+        (sum(math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]) for i in range(1, len(p))), p)
+        for p in stitched
+    ]
+    kept, _ = _deduplicate_lineart_by_occupancy(
+        scored,
+        res=res,
+        diam_px=diam_px,
+        max_strokes=max_strokes,
+        spacing_mult=2.55,
+    )
+
+    sketch_rgb = (118, 114, 124) if is_anime_art else (148, 146, 152)
+    return [
+        Stroke(
+            points=pts,
+            color_rgb=sketch_rgb,
+            brush_diameter_frac=fine_diam_frac,
+            brush_tier_idx=fine_tier_idx,
+            is_bucket_fill=False,
+            pass_name="05_under_sketch",
+            region_tag="sketch",
+        )
+        for pts in kept
+    ]
+
+
 def _compute_safe_inset_square(
     src_w: int = 1,
     src_h: int = 1,
@@ -2967,6 +3666,34 @@ def build_paint_plan(
 
         raw_strokes.extend(eng_strokes)
 
+        # Human-artist drawing order:
+        # 1) Annotate every stroke with its natural semantic part (bg / skin / hair / clothes / eye_left / eye_right / mouth_nose)
+        # 2) Prepend a clean, sweeping, zero-halo rough pencil under-sketch (05_under_sketch) strictly inside covered pixels!
+        if render_cfg.drawing_order == "artist":
+            fg_mask_art, _ = _compute_fg_distance_map(target_lab, background_rgb, plan_safe_mask)
+            part_map, id_to_tag = _build_artist_part_map(
+                styled_rgb=styled_rgb,
+                target_lab=target_lab,
+                saliency=saliency,
+                fg_mask=fg_mask_art,
+                content_box=content_box,
+                is_anime_art=is_anime_art,
+            )
+            raw_strokes = _annotate_strokes_artist_parts(raw_strokes, part_map, id_to_tag)
+            if render_cfg.add_under_sketch and len(art_tiers) > 0:
+                sketch_cap = min(56, max(18, int(round(stroke_budget * 0.026))))
+                under_sketch = _synthesize_under_sketch(
+                    clean_line_rgb=clean_line_rgb,
+                    vcanvas=vcanvas,
+                    safe_mask=plan_safe_mask,
+                    fine_diam_frac=art_tiers[-1],
+                    fine_tier_idx=len(art_tiers) - 1,
+                    max_strokes=sketch_cap,
+                    is_anime_art=is_anime_art,
+                    part_map=part_map,
+                )
+                raw_strokes.extend(under_sketch)
+
     # Map artwork strokes strictly into obstacle-free inset square when safe_inset_frame=True
     if use_inset:
         mapped_strokes: list[Stroke] = []
@@ -2984,6 +3711,7 @@ def build_paint_plan(
                     brush_tier_idx=s.brush_tier_idx,
                     is_bucket_fill=False,
                     pass_name=s.pass_name,
+                    region_tag=s.region_tag,
                 )
             )
         raw_strokes = mapped_strokes
@@ -3000,7 +3728,7 @@ def build_paint_plan(
     else:
         raw_strokes, _ = clip_strokes_to_safe_zones(raw_strokes, [], pad=0.008)
 
-    final_strokes = batch_and_sort_strokes(raw_strokes)
+    final_strokes = batch_and_sort_strokes(raw_strokes, drawing_order=render_cfg.drawing_order)
 
     # Faithfully simulate final exact strokes so preview matches physical execution 100%
     _report_progress(progress_cb, 0.95, "Simulating final canvas & metrics...")

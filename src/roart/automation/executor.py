@@ -5,6 +5,7 @@ from __future__ import annotations
 import colorsys
 from dataclasses import dataclass
 import math
+import random
 import threading
 import time
 from typing import Callable, Literal
@@ -1851,6 +1852,7 @@ class DrawingExecutor:
         down_dwell_ms: float,
         release_ms: float,
         pause_wait_fn: Callable[[], bool],
+        drag_step_ms_override: float | None = None,
     ) -> None:
         """Draw one pre-validated safe pixel polyline with guaranteed zero stray lines."""
         if not pts or self._stop_event.is_set():
@@ -1961,10 +1963,15 @@ class DrawingExecutor:
                             break
                         seg_d = math.hypot(nx - cur_x, ny - cur_y)
                         self._move_tracked(nx, ny)
-                        self.backend.sleep_ms(timing.drag_step_ms)
+                        eff_step_ms = (
+                            float(drag_step_ms_override)
+                            if drag_step_ms_override is not None
+                            else float(timing.drag_step_ms)
+                        )
+                        self.backend.sleep_ms(eff_step_ms)
                         drag_travel_px += seg_d
                         drag_steps += 1
-                        drag_time_ms += float(timing.drag_step_ms)
+                        drag_time_ms += eff_step_ms
                         cur_x, cur_y = nx, ny
                         idx += 1
 
@@ -2141,6 +2148,17 @@ class DrawingExecutor:
                 current_brush: float | None = None
                 current_color: tuple[int, int, int] | None = None
                 last_slider_xy: tuple[int, int] | None = None
+                prev_region_tag: str = ""
+                pace_rng = random.Random()
+                region_labels_ko = {
+                    "sketch": "밑그림",
+                    "bg": "배경",
+                    "skin": "피부",
+                    "hair": "머리카락",
+                    "eye_left": "왼쪽 눈",
+                    "eye_right": "오른쪽 눈",
+                    "mouth_nose": "코·입",
+                }
 
                 # Focus wake-up click on safe dark strip above whiteboard (live Win32 only)
                 # so Windows activates the Roblox window before the first real button click.
@@ -2193,7 +2211,16 @@ class DrawingExecutor:
                             profile.brush_min_value
                             + t_b * (profile.brush_max_value - profile.brush_min_value)
                         ))
-                        last_pass = f"브러시 {b_num} · {stroke.hex_color}"
+                        rtag = (stroke.region_tag or "").lower()
+                        if rtag in region_labels_ko:
+                            part_lbl = f" · {region_labels_ko[rtag]}"
+                        elif rtag.startswith("clothes_"):
+                            part_lbl = " · 의상"
+                        elif rtag.startswith("part_"):
+                            part_lbl = " · 구역"
+                        else:
+                            part_lbl = ""
+                        last_pass = f"브러시 {b_num}{part_lbl} · {stroke.hex_color}"
 
                     if self._stop_event.is_set():
                         return self._emit(
@@ -2475,6 +2502,36 @@ class DrawingExecutor:
                             paused_total_s += dt_mid
                             return ok_mid
 
+                        # Organic human pacing: subtle breath pause when switching anatomical parts
+                        # and slightly more deliberate stroke speed on eyes/mouth/sketch/lineart!
+                        rtag_cur = (stroke.region_tag or "").lower()
+                        use_human_pace = bool(getattr(timing, "human_pacing", False))
+                        if (
+                            use_human_pace
+                            and rtag_cur
+                            and prev_region_tag
+                            and rtag_cur != prev_region_tag
+                            and not self._stop_event.is_set()
+                        ):
+                            breath_ms = pace_rng.uniform(250.0, 520.0)
+                            self.backend.sleep_ms(breath_ms)
+
+                        is_delicate = (
+                            rtag_cur in ("sketch", "eye_left", "eye_right", "mouth_nose")
+                            or "lineart" in stroke.pass_name.lower()
+                            or "highlight" in stroke.pass_name.lower()
+                        )
+                        if use_human_pace:
+                            eff_drag_step_ms: float | None = float(timing.drag_step_ms) + (
+                                pace_rng.uniform(1.2, 2.2) if is_delicate else pace_rng.uniform(0.0, 0.7)
+                            )
+                            eff_release_ms = release_ms + (
+                                pace_rng.uniform(10.0, 28.0) if is_delicate else pace_rng.uniform(0.0, 12.0)
+                            )
+                        else:
+                            eff_drag_step_ms = None
+                            eff_release_ms = release_ms
+
                         for subpath in safe_subpaths:
                             if self._stop_event.is_set():
                                 break
@@ -2487,9 +2544,12 @@ class DrawingExecutor:
                                 timing=timing,
                                 zones=active_zones,
                                 down_dwell_ms=down_dwell_ms,
-                                release_ms=release_ms,
+                                release_ms=eff_release_ms,
                                 pause_wait_fn=_mid_stroke_pause_wait,
+                                drag_step_ms_override=eff_drag_step_ms,
                             )
+                        if rtag_cur:
+                            prev_region_tag = rtag_cur
 
                     if self._stop_event.is_set():
                         return self._emit(

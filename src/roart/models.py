@@ -227,6 +227,7 @@ class TimingProfile:
     brush_change_ms: float = 95.0
     min_drag_for_dot_px: float = 1.5
     failsafe_jump_px: int = 180
+    human_pacing: bool = True  # Organic part-transition breath pauses & careful facial detail rhythm
 
     def min_safe_release_ms(self) -> float:
         """Minimum release pause to cross at least 1 Roblox render frame cleanly."""
@@ -312,6 +313,8 @@ class RenderConfig:
     respect_safe_zones: bool = True
     safe_inset_frame: bool = True  # Frame entire artwork strictly inside obstacle-free inner box by default
     clean_light_bg: bool = True  # Auto-skip border-connected near-white studio backdrops on white canvas
+    drawing_order: Literal["artist", "fast"] = "artist"  # "artist": rough sketch -> part-by-part -> eyes/mouth -> highlights
+    add_under_sketch: bool = True  # Light top-to-bottom silhouette & landmark guide sketch first in artist mode
 
     @classmethod
     def from_preset(
@@ -387,6 +390,7 @@ class Stroke:
     brush_tier_idx: int = 0
     is_bucket_fill: bool = False
     pass_name: str = ""
+    region_tag: str = ""  # Semantic artist part (e.g. "sketch", "bg", "skin", "hair", "clothes_0", "eye_left", "eye_right", "mouth_nose")
 
     @property
     def hex_color(self) -> str:

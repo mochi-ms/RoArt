@@ -91,12 +91,18 @@ def test_safe_inset_frame_has_zero_clipping_and_high_fidelity() -> None:
     render_cfg = RenderConfig.from_preset("balanced", engine_mode="painterly")
     render_cfg.safe_inset_frame = True
 
-    plan = build_paint_plan(src, StyleConfig(), render_cfg, profile, timing)
-    assert plan.stats.clipped_strokes == 0
-    assert plan.stats.ssim_score >= 0.85
-    assert plan.stats.estimated_seconds < 480.0
-    # Painterly Brush 3 tier & polish are unified in Stage 20 so color switches stay lean
-    assert plan.stats.color_switches <= 165
+    # Default artist order: zero clipping, high fidelity, and reasonable ETA
+    plan_artist = build_paint_plan(src, StyleConfig(), render_cfg, profile, timing)
+    assert plan_artist.stats.clipped_strokes == 0
+    assert plan_artist.stats.ssim_score >= 0.85
+    assert plan_artist.stats.estimated_seconds < 480.0
+
+    # Fast order: Painterly Brush 3 tier & polish are unified in Stage 20 so color switches stay lean
+    render_cfg.drawing_order = "fast"
+    plan_fast = build_paint_plan(src, StyleConfig(), render_cfg, profile, timing)
+    assert plan_fast.stats.clipped_strokes == 0
+    assert plan_fast.stats.ssim_score >= 0.85
+    assert plan_fast.stats.color_switches <= 165
 
 
 def test_podiums_reversed_hsv_mapping_accuracy() -> None:
@@ -286,5 +292,75 @@ def test_anime_illustration_auto_detect_and_crisp_ink_lineart() -> None:
             timing,
         )
         line_strokes = [s for s in plan.strokes if s.pass_name == "30_lineart"]
-        assert len(line_strokes) >= 12, f"Expected crisp traced anime ink strokes in {emode}, got {len(line_strokes)}"
+        total_line_arc = sum(
+            sum(
+                ((s.points[i][0] - s.points[i - 1][0]) ** 2 + (s.points[i][1] - s.points[i - 1][1]) ** 2) ** 0.5
+                for i in range(1, len(s.points))
+            )
+            for s in line_strokes
+        )
+        assert len(line_strokes) >= 5, f"Expected crisp stitched anime ink strokes in {emode}, got {len(line_strokes)}"
+        assert total_line_arc >= 0.30, f"Expected substantial flowing lineart coverage in {emode}, got {total_line_arc:.2f}"
+        assert (total_line_arc / float(len(line_strokes))) >= 0.035, (
+            f"Expected stitched flowing lineart (not tiny choppy stubs) in {emode}"
+        )
         assert plan.stats.ssim_score >= 0.72
+
+
+def test_human_artist_order_sketch_part_separation_and_anti_hairy_lineart() -> None:
+    """Verify rough sketch runs first, hair NEVER interleaves with eyes, and hairy line stubs stitch cleanly."""
+    from roart.engine.renderer import _stitch_and_smooth_polylines
+
+    # 1. Anti-hairy-line ('털선') proof: 3 aligned fragmented stubs merge into 1 smooth flowing stroke!
+    stub_a = [(0.20, 0.20), (0.24, 0.24), (0.28, 0.28)]
+    stub_b = [(0.288, 0.288), (0.33, 0.33), (0.37, 0.37)]
+    stub_c = [(0.378, 0.378), (0.42, 0.42), (0.46, 0.46)]
+    stitched = _stitch_and_smooth_polylines(
+        [stub_a, stub_b, stub_c],
+        res=384,
+        max_gap_norm=0.018,
+        min_cos=0.42,
+        min_arc_norm=0.02,
+        simplify_eps=0.002,
+    )
+    assert len(stitched) == 1, f"Expected 3 collinear stubs to stitch into 1 clean curve, got {len(stitched)}"
+
+    # 2. Build a synthetic portrait (skin face + dark hair + blue jacket + two dark eyes + red lips)
+    portrait = np.full((384, 384, 3), 255, dtype=np.uint8)
+    # Dark brown hair mass on top & sides
+    cv2.ellipse(portrait, (192, 130), (88, 92), 0, 0, 360, (36, 24, 20), -1)
+    # Peach skin face + neck
+    cv2.ellipse(portrait, (192, 152), (56, 66), 0, 0, 360, (238, 198, 178), -1)
+    cv2.rectangle(portrait, (172, 208), (212, 242), (232, 190, 170), -1)
+    # Dark hair bangs overlapping top forehead
+    cv2.ellipse(portrait, (192, 96), (62, 26), 0, 0, 180, (36, 24, 20), -1)
+    # Two dark eyes (exact same dark color as hair!) + bright catchlights + red lips
+    for ex in (168, 216):
+        cv2.circle(portrait, (ex, 146), 9, (36, 24, 20), -1)
+        cv2.circle(portrait, (ex - 2, 144), 2, (250, 250, 250), -1)
+    cv2.ellipse(portrait, (192, 186), (18, 7), 0, 0, 360, (205, 82, 92), -1)
+    # Blue jacket torso
+    cv2.rectangle(portrait, (98, 238), (286, 368), (58, 118, 202), -1)
+
+    profile = default_podiums_profile()
+    timing = TIMING_PRESETS["balanced"]
+    rcfg = RenderConfig.from_preset("balanced", engine_mode="precision_rle", min_brush_frac=profile.brush_min_diameter_frac)
+    rcfg.drawing_order = "artist"
+    rcfg.add_under_sketch = True
+
+    plan = build_paint_plan(portrait, StyleConfig(fit_mode="contain"), rcfg, profile, timing)
+    assert plan.stats.ssim_score >= 0.85
+
+    # (a) Under-sketch must appear strictly BEFORE all fill strokes!
+    sketch_idx = [i for i, s in enumerate(plan.strokes) if s.pass_name == "05_under_sketch"]
+    fill_idx = [i for i, s in enumerate(plan.strokes) if s.pass_name.startswith("1")]
+    assert len(sketch_idx) >= 3, "Expected light rough under-sketch strokes first"
+    assert max(sketch_idx) < min(fill_idx), "Under-sketch must finish strictly before fill passes!"
+
+    # (b) In Fine Detail (tier 2), Hair MUST complete strictly BEFORE Left Eye -> Right Eye -> Mouth!
+    fine_hair = [i for i, s in enumerate(plan.strokes) if s.brush_tier_idx == 2 and s.pass_name.startswith(("1", "2")) and s.region_tag == "hair"]
+    fine_el = [i for i, s in enumerate(plan.strokes) if s.brush_tier_idx == 2 and s.pass_name.startswith(("1", "2")) and s.region_tag == "eye_left"]
+    fine_er = [i for i, s in enumerate(plan.strokes) if s.brush_tier_idx == 2 and s.pass_name.startswith(("1", "2")) and s.region_tag == "eye_right"]
+    assert fine_hair and fine_el and fine_er, "Expected hair, left eye, and right eye fine strokes"
+    assert max(fine_hair) < min(fine_el), "Hair fine detail must finish before Left Eye (never jump hair <-> eye)!"
+    assert max(fine_el) < min(fine_er), "Left Eye must finish completely before moving to Right Eye!"

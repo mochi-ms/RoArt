@@ -286,6 +286,7 @@ def clip_strokes_to_safe_zones(
                     brush_tier_idx=stroke.brush_tier_idx,
                     is_bucket_fill=True,
                     pass_name=stroke.pass_name,
+                    region_tag=stroke.region_tag,
                 )
             )
             continue
@@ -305,6 +306,7 @@ def clip_strokes_to_safe_zones(
                     brush_tier_idx=stroke.brush_tier_idx,
                     is_bucket_fill=False,
                     pass_name=stroke.pass_name,
+                    region_tag=stroke.region_tag,
                 )
             )
             continue
@@ -330,6 +332,7 @@ def clip_strokes_to_safe_zones(
                     brush_tier_idx=stroke.brush_tier_idx,
                     is_bucket_fill=False,
                     pass_name=stroke.pass_name,
+                    region_tag=stroke.region_tag,
                 )
             )
             continue
@@ -348,6 +351,7 @@ def clip_strokes_to_safe_zones(
                         brush_tier_idx=stroke.brush_tier_idx,
                         is_bucket_fill=False,
                         pass_name=stroke.pass_name,
+                        region_tag=stroke.region_tag,
                     )
                 )
             continue
@@ -393,6 +397,7 @@ def clip_strokes_to_safe_zones(
                         brush_tier_idx=stroke.brush_tier_idx,
                         is_bucket_fill=False,
                         pass_name=stroke.pass_name,
+                        region_tag=stroke.region_tag,
                     )
                 )
                 continue
@@ -418,6 +423,7 @@ def clip_strokes_to_safe_zones(
                         brush_tier_idx=stroke.brush_tier_idx,
                         is_bucket_fill=False,
                         pass_name=stroke.pass_name,
+                        region_tag=stroke.region_tag,
                     )
                 )
 
@@ -430,6 +436,8 @@ def _stage_rank_for_pass(pass_name: str, is_bucket: bool) -> int:
     low = pass_name.lower()
     if "bucket" in low:
         return 0
+    if "under_sketch" in low or low.startswith("05_"):
+        return 5
     if "highlight" in low or "catchlight" in low:
         return 95
     if "lineart_soft" in low:
@@ -439,6 +447,118 @@ def _stage_rank_for_pass(pass_name: str, is_bucket: bool) -> int:
     # Keep RLE/region/painterly fine detail & residual polish in the SAME stage (grouped by
     # brush_tier_idx) so we never switch through the entire 64-color palette twice for Brush 3!
     return 20
+
+
+def _artist_part_rank(region_tag: str, stage: int, is_fine_tier: bool) -> tuple[int, str]:
+    """Return natural human-artist painting order rank for a semantic anatomical/spatial part.
+
+    Guarantees:
+    - Base/mid fills: backdrop -> face/skin base -> hair mass -> clothes/body parts -> (any focal)
+    - Fine details:   backdrop -> hair strands -> clothes/props -> soft face shading ->
+                      Left Eye (complete!) -> Right Eye (complete!) -> Nose & Mouth (complete!)
+    - Lineart:        hair/head -> face -> left eye -> right eye -> mouth -> clothes/body -> bg
+    - Highlights:     left eye -> right eye -> mouth -> hair -> rest
+    """
+    tag = (region_tag or "").strip().lower()
+    if not tag:
+        return (50, "")
+
+    def _suffix_num(prefix: str, base: int) -> int:
+        try:
+            return base + int(tag[len(prefix) :])
+        except ValueError:
+            return base
+
+    if stage == 5:
+        # Rough sketch flows naturally top-to-bottom: silhouette/hair -> face -> eyes -> body
+        if tag == "hair":
+            return (1, tag)
+        if tag == "skin":
+            return (2, tag)
+        if tag == "eye_left":
+            return (3, tag)
+        if tag == "eye_right":
+            return (4, tag)
+        if tag == "mouth_nose":
+            return (5, tag)
+        if tag.startswith("clothes_"):
+            return (_suffix_num("clothes_", 10), tag)
+        if tag.startswith("part_"):
+            return (_suffix_num("part_", 10), tag)
+        if tag == "bg":
+            return (40, tag)
+        return (25, tag)
+
+    if stage in (75, 85):
+        # Finishing lineart: head/hair -> face contour -> eyes -> mouth -> body/clothes -> bg
+        if tag == "hair":
+            return (1, tag)
+        if tag == "skin":
+            return (2, tag)
+        if tag == "eye_left":
+            return (3, tag)
+        if tag == "eye_right":
+            return (4, tag)
+        if tag == "mouth_nose":
+            return (5, tag)
+        if tag.startswith("clothes_"):
+            return (_suffix_num("clothes_", 10), tag)
+        if tag.startswith("part_"):
+            return (_suffix_num("part_", 10), tag)
+        if tag == "bg":
+            return (40, tag)
+        return (25, tag)
+
+    if stage == 95:
+        # Specular catchlights & highlights: left eye -> right eye -> lips -> hair shine -> rest
+        if tag == "eye_left":
+            return (1, tag)
+        if tag == "eye_right":
+            return (2, tag)
+        if tag == "mouth_nose":
+            return (3, tag)
+        if tag == "hair":
+            return (4, tag)
+        return (10, tag)
+
+    # Main paint fill stages (stage == 20)
+    if is_fine_tier:
+        # Fine detail: bg -> hair strands -> clothes (upper/lower) -> face shading -> Left Eye -> Right Eye -> Mouth!
+        if tag == "bg":
+            return (0, "bg")
+        if tag == "hair":
+            return (1, "hair")
+        if tag.startswith("clothes_"):
+            idx_c = _suffix_num("clothes_", 0)
+            return (5 + min(1, idx_c), f"clothes_{min(1, idx_c)}")
+        if tag.startswith("part_"):
+            return (_suffix_num("part_", 5), tag)
+        if tag == "skin":
+            return (60, "skin")
+        if tag == "eye_left":
+            return (80, "eye_left")
+        if tag == "eye_right":
+            return (81, "eye_right")
+        if tag == "mouth_nose":
+            return (82, "mouth_nose")
+        return (40, tag)
+
+    # Coarse & mid base coats: 4 clean broad artist passes (bg -> face/skin -> hair mass -> clothes/body)
+    # Merging sub-clusters on coarse/mid avoids redundant color switches while keeping part separation 100% crisp!
+    if tag == "bg":
+        return (0, "bg")
+    if tag in ("skin", "eye_left", "eye_right", "mouth_nose"):
+        return (1, "skin")
+    if tag == "hair":
+        return (2, "hair")
+    if tag.startswith("clothes_"):
+        return (3, "clothes")
+    if tag.startswith("part_"):
+        # Group general artworks into upper half -> lower half on coarse/mid so switches stay lean
+        idx_p = _suffix_num("part_", 0)
+        band = 0 if idx_p <= 1 else 1
+        return (2 + band, f"band_{band}")
+    return (4, "body")
 
 
 def _rgb_dist_perceptual(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
@@ -503,6 +623,7 @@ def _consolidate_rare_near_colors(
                         brush_tier_idx=s.brush_tier_idx,
                         is_bucket_fill=s.is_bucket_fill,
                         pass_name=s.pass_name,
+                        region_tag=s.region_tag,
                     )
                 )
         else:
@@ -522,18 +643,50 @@ def _hsv_step_cost(a_hsv: tuple[float, float, float], b_hsv: tuple[float, float,
     return 1.35 * dv + 0.42 * dh * avg_s + 0.30 * ds
 
 
+def _orient_stroke_human(stroke: Stroke) -> Stroke:
+    """Orient an open lineart/sketch stroke naturally top-to-bottom (or left-to-right if horizontal)."""
+    pts = stroke.points
+    if len(pts) < 2:
+        return stroke
+    dx = pts[-1][0] - pts[0][0]
+    dy = pts[-1][1] - pts[0][1]
+    should_reverse = False
+    if abs(dy) >= abs(dx) * 0.65:
+        # Mostly vertical/diagonal: pull pen downward (like a real human hand!)
+        should_reverse = dy < -0.004
+    else:
+        # Mostly horizontal: pull pen left-to-right
+        should_reverse = dx < -0.004
+    if not should_reverse:
+        return stroke
+    return Stroke(
+        points=list(reversed(pts)),
+        color_rgb=stroke.color_rgb,
+        brush_diameter_frac=stroke.brush_diameter_frac,
+        brush_tier_idx=stroke.brush_tier_idx,
+        is_bucket_fill=stroke.is_bucket_fill,
+        pass_name=stroke.pass_name,
+        region_tag=stroke.region_tag,
+    )
+
+
 def _order_strokes_nearest_neighbor(
     strokes: list[Stroke],
     start_cursor: tuple[float, float],
+    artist_flow: bool = False,
+    strict_human_dir: bool = False,
 ) -> tuple[list[Stroke], tuple[float, float]]:
-    """Fast vectorized Nearest-Neighbor travel sorting with bidirectional stroke reversal."""
+    """Fast vectorized Nearest-Neighbor travel sorting with optional top-to-bottom artist flow."""
     n = len(strokes)
     if n == 0:
         return [], start_cursor
+    if strict_human_dir:
+        strokes = [_orient_stroke_human(s) for s in strokes]
+
     if n == 1:
         s = strokes[0]
         pts = s.points
-        if len(pts) >= 2:
+        if not strict_human_dir and len(pts) >= 2:
             d_start = (pts[0][0] - start_cursor[0]) ** 2 + (pts[0][1] - start_cursor[1]) ** 2
             d_end = (pts[-1][0] - start_cursor[0]) ** 2 + (pts[-1][1] - start_cursor[1]) ** 2
             if d_end < d_start:
@@ -544,6 +697,7 @@ def _order_strokes_nearest_neighbor(
                     brush_tier_idx=s.brush_tier_idx,
                     is_bucket_fill=s.is_bucket_fill,
                     pass_name=s.pass_name,
+                    region_tag=s.region_tag,
                 )
                 return [rev], rev.points[-1]
         return [s], pts[-1]
@@ -558,23 +712,47 @@ def _order_strokes_nearest_neighbor(
 
     visited = np.zeros(n, dtype=bool)
     ordered: list[Stroke] = []
-    cx, cy = float(start_cursor[0]), float(start_cursor[1])
+    if artist_flow:
+        # Begin each new part cleanly near its top-leftmost stroke (crown of hair, top of face/collar)
+        top_scores = starts[:, 1] * 1.4 + starts[:, 0] * 0.35
+        first_idx = int(np.argmin(top_scores))
+        visited[first_idx] = True
+        first_s = strokes[first_idx]
+        ordered.append(first_s)
+        cx, cy = float(first_s.points[-1][0]), float(first_s.points[-1][1])
+        remaining = n - 1
+    else:
+        cx, cy = float(start_cursor[0]), float(start_cursor[1])
+        remaining = n
+
     inf = np.float32(1e9)
+    up_weight = np.float32(0.18 if strict_human_dir else (0.10 if artist_flow else 0.0))
 
-    for _ in range(n):
+    for _ in range(remaining):
         ds = (starts[:, 0] - cx) ** 2 + (starts[:, 1] - cy) ** 2
-        de = (ends[:, 0] - cx) ** 2 + (ends[:, 1] - cy) ** 2
+        if up_weight > 0.0:
+            # Gentle penalty for jumping back upward so the hand sweeps smoothly top -> bottom
+            up_s = np.maximum(np.float32(0.0), cy - starts[:, 1])
+            ds = ds + up_weight * up_s * up_s
         ds[visited] = inf
-        de[visited] = inf
 
-        best_s_idx = int(np.argmin(ds))
-        best_e_idx = int(np.argmin(de))
-        if de[best_e_idx] < ds[best_s_idx]:
-            idx = best_e_idx
-            reverse = True
-        else:
-            idx = best_s_idx
+        if strict_human_dir:
+            idx = int(np.argmin(ds))
             reverse = False
+        else:
+            de = (ends[:, 0] - cx) ** 2 + (ends[:, 1] - cy) ** 2
+            if up_weight > 0.0:
+                up_e = np.maximum(np.float32(0.0), cy - ends[:, 1])
+                de = de + up_weight * up_e * up_e
+            de[visited] = inf
+            best_s_idx = int(np.argmin(ds))
+            best_e_idx = int(np.argmin(de))
+            if de[best_e_idx] < ds[best_s_idx]:
+                idx = best_e_idx
+                reverse = True
+            else:
+                idx = best_s_idx
+                reverse = False
 
         visited[idx] = True
         s = strokes[idx]
@@ -588,6 +766,7 @@ def _order_strokes_nearest_neighbor(
                     brush_tier_idx=s.brush_tier_idx,
                     is_bucket_fill=s.is_bucket_fill,
                     pass_name=s.pass_name,
+                    region_tag=s.region_tag,
                 )
             )
             cx, cy = pts[-1][0], pts[-1][1]
@@ -598,42 +777,62 @@ def _order_strokes_nearest_neighbor(
     return ordered, (cx, cy)
 
 
-def batch_and_sort_strokes(strokes: list[Stroke]) -> list[Stroke]:
-    """Batch strokes by color and optimize travel while STRICTLY preserving artist's painter's order.
+def batch_and_sort_strokes(
+    strokes: list[Stroke],
+    drawing_order: str = "artist",
+) -> list[Stroke]:
+    """Batch strokes by natural artist parts (or global color in 'fast' mode) with painter's order.
 
-    Artist order invariant:
-      Bucket fill -> Stage 1 Large Mass (coarse) -> Stage 2 Mid Shading (mid) ->
-      Stage 3 Fine Detail & Polish (fine, unified to cut duplicate color switches!) ->
-      Stage 4 Crisp Ink/Shadow Contours -> Stage 5 Specular Catchlights LAST.
-    Within each (stage_rank, brush_tier_idx) group:
-      - Prunes tiny 1-2 stroke near-duplicate outlier colors (saves 20-35% color switches).
-      - Chains colors smoothly in HSV Value/Hue order (light -> mid -> dark shading, skipping
-        redundant Value-bar drags and looking organic like a real digital artist).
-      - Orders strokes inside each color batch by bidirectional Nearest-Neighbor.
+    Artist order ('artist', default):
+      Stage 0: Bucket fill
+      Stage 5: Light top-to-bottom rough sketch contours (05_under_sketch)
+      Stage 20: Brush-tier painter's layers (Coarse -> Mid -> Fine), strictly PART-BY-PART within
+                each tier so hair NEVER jumps mid-way into eyes or clothes:
+                - Coarse/Mid: Background -> Skin base -> Hair mass -> Clothes/Body
+                - Fine:       Background -> Hair strands -> Clothes -> Face shading ->
+                              Left Eye -> Right Eye -> Nose & Mouth!
+      Stage 85: Clean stitched finishing ink/lineart (Head/Hair -> Face/Eyes -> Body)
+      Stage 95: Specular eye catchlights & hair highlights LAST.
     """
     if not strokes:
         return []
 
+    use_artist_parts = (drawing_order == "artist") and any(bool(s.region_tag) for s in strokes if not s.is_bucket_fill)
+
+    # Identify finest brush tier inside stage 20 so fine detail separates Hair -> Clothes -> Skin -> Eyes -> Mouth
+    stage20_tiers = {
+        int(s.brush_tier_idx)
+        for s in strokes
+        if not s.is_bucket_fill and _stage_rank_for_pass(s.pass_name, False) == 20
+    }
+    finest_fill_tier = max(stage20_tiers) if stage20_tiers else 0
+
     buckets: list[Stroke] = []
-    groups: dict[tuple[int, int], list[Stroke]] = {}
-    first_seen: dict[tuple[int, int], int] = {}
+    groups: dict[tuple[int, int, int, str], list[Stroke]] = {}
+    first_seen: dict[tuple[int, int, int, str], int] = {}
 
     for idx, s in enumerate(strokes):
         if s.is_bucket_fill:
             buckets.append(s)
             continue
         stage = _stage_rank_for_pass(s.pass_name, False)
-        key = (stage, int(s.brush_tier_idx))
+        tier_idx = int(s.brush_tier_idx)
+        if use_artist_parts and stage != 5:
+            is_fine = (stage == 20) and (tier_idx == finest_fill_tier) and (len(stage20_tiers) > 1 or s.brush_diameter_frac <= 0.012)
+            p_rank, p_tag = _artist_part_rank(s.region_tag, stage, is_fine_tier=is_fine)
+            key = (stage, tier_idx, p_rank, p_tag)
+        else:
+            key = (stage, tier_idx, 0, "")
         if key not in groups:
             groups[key] = []
             first_seen[key] = idx
         groups[key].append(s)
 
-    def _group_sort_key(key: tuple[int, int]) -> tuple[int, int, float, int]:
-        stage, tier_idx = key
+    def _group_sort_key(key: tuple[int, int, int, str]) -> tuple[int, int, int, str, float, int]:
+        stage, tier_idx, p_rank, p_tag = key
         g_strokes = groups[key]
         avg_diam = sum(st.brush_diameter_frac for st in g_strokes) / max(1, len(g_strokes))
-        return (stage, tier_idx, -avg_diam, first_seen[key])
+        return (stage, tier_idx, p_rank, p_tag, -avg_diam, first_seen[key])
 
     sorted_group_keys = sorted(groups.keys(), key=_group_sort_key)
 
@@ -642,15 +841,16 @@ def batch_and_sort_strokes(strokes: list[Stroke]) -> list[Stroke]:
     last_color: tuple[int, int, int] | None = buckets[-1].color_rgb if buckets else None
 
     for key in sorted_group_keys:
-        stage, _ = key
+        stage, _, _, _ = key
         g_strokes = groups[key]
         color_map: dict[tuple[int, int, int], list[Stroke]] = {}
         for s in g_strokes:
             color_map.setdefault(s.color_rgb, []).append(s)
 
         # Consolidate rare near-duplicate muted colors inside fill stages (protecting vivid accents)
-        if stage < 70:
-            color_map = _consolidate_rare_near_colors(color_map, max_perceptual_dist=18.5)
+        if stage == 20:
+            merge_dist = 20.5 if use_artist_parts else 18.5
+            color_map = _consolidate_rare_near_colors(color_map, max_perceptual_dist=merge_dist)
 
         remaining_colors = list(color_map.keys())
         hsv_cache: dict[tuple[int, int, int], tuple[float, float, float]] = {
@@ -665,8 +865,7 @@ def batch_and_sort_strokes(strokes: list[Stroke]) -> list[Stroke]:
             remaining_colors.remove(last_color)
             ref_hsv = hsv_cache[last_color]
         else:
-            # Start artist-style from darkest/broadest shadow mass -> midtones -> bright highlights on top
-            # (keeps smooth HSV Value progression while preventing thick dark strokes from smudging faces!)
+            # Start artist-style from largest/mid-dark mass inside this part -> smooth HSV shading
             best_start = min(
                 range(len(remaining_colors)),
                 key=lambda i: (hsv_cache[remaining_colors[i]][2], -len(color_map[remaining_colors[i]])),
@@ -687,8 +886,14 @@ def batch_and_sort_strokes(strokes: list[Stroke]) -> list[Stroke]:
             ordered_colors.append(chosen_c)
             ref_hsv = hsv_cache[chosen_c]
 
+        is_contour_stage = stage in (5, 75, 85)
         for c in ordered_colors:
-            ordered_batch, cursor = _order_strokes_nearest_neighbor(color_map[c], cursor)
+            ordered_batch, cursor = _order_strokes_nearest_neighbor(
+                color_map[c],
+                cursor,
+                artist_flow=(drawing_order == "artist"),
+                strict_human_dir=(drawing_order == "artist" and is_contour_stage),
+            )
             result.extend(ordered_batch)
             last_color = c
 
@@ -715,6 +920,8 @@ def estimate_draw_time(
     prev_color: tuple[int, int, int] | None = None
     prev_brush: float | None = None
     prev_was_bucket: bool | None = None
+    prev_region: str = ""
+    use_human_pace = bool(getattr(timing, "human_pacing", False))
 
     step_px = max(1.0, float(timing.drag_step_px))
     frame_ms = 1000.0 / max(24, int(timing.target_fps))
@@ -794,6 +1001,15 @@ def estimate_draw_time(
 
         if pts:
             prev_end_px = (pts[-1][0] * canvas_px, pts[-1][1] * canvas_px)
+        if use_human_pace:
+            if stroke.region_tag and prev_region and stroke.region_tag != prev_region:
+                total_ms += 360.0
+            if stroke.region_tag in ("eye_left", "eye_right", "mouth_nose", "sketch"):
+                total_ms += 22.0
+            else:
+                total_ms += 8.0
+            if stroke.region_tag:
+                prev_region = stroke.region_tag
         total_ms += drag_ms
 
     return total_ms / 1000.0, color_switches, brush_switches

@@ -734,6 +734,13 @@ class MainWindow(QMainWindow):
         self._seg_engine_easy.changed.connect(self._on_easy_engine_changed)
         lay.addWidget(self._seg_engine_easy)
 
+        self._seg_order_easy = SegmentedControl(
+            [("artist", "자연스러운 화가 순서"), ("fast", "최속 순서")],
+            parent=page,
+        )
+        self._seg_order_easy.changed.connect(self._on_drawing_order_changed)
+        lay.addWidget(self._seg_order_easy)
+
         # 3. 안전 · 그릴 영역
         lay.addWidget(SectionHeader("3. 안전 · 그릴 영역", page))
 
@@ -936,9 +943,29 @@ class MainWindow(QMainWindow):
             subtitle="연회색·미백 스튜디오 배경을 생략해 속도와 인물 디테일 강화",
             parent=page,
         )
-        for tog in (self._tog_bucket, self._tog_safe, self._tog_lineart_pass, self._tog_clean_light_bg):
+        self._tog_under_sketch = ToggleRow(
+            "밑그림 스케치 먼저 그리기",
+            checked=True,
+            subtitle="화가 순서 모드에서 얇은 펜으로 윤곽 밑그림을 먼저 잡은 뒤 채색",
+            parent=page,
+        )
+        self._tog_human_pacing = ToggleRow(
+            "사람처럼 속도·숨고르기 조절",
+            checked=True,
+            subtitle="부위 전환 시 짧은 멈춤과 눈·입·선화 세밀 속도 자동 조절",
+            parent=page,
+        )
+        for tog in (
+            self._tog_bucket,
+            self._tog_safe,
+            self._tog_lineart_pass,
+            self._tog_clean_light_bg,
+            self._tog_under_sketch,
+        ):
             tog.toggled.connect(self._on_engine_param_changed)
             lay.addWidget(tog)
+        self._tog_human_pacing.toggled.connect(self._on_human_pacing_toggled)
+        lay.addWidget(self._tog_human_pacing)
 
         # Section C: 타이밍 · 프로필
         lay.addWidget(SectionHeader("타이밍 · 프로필", page))
@@ -1186,6 +1213,7 @@ class MainWindow(QMainWindow):
                 easy_q = "balanced"
             self._seg_quality_easy.set_value(easy_q)
             self._seg_engine_easy.set_value(self._render_cfg.engine_mode)
+            self._seg_order_easy.set_value(self._render_cfg.drawing_order)
             self._tog_safe_inset.set_checked(self._render_cfg.safe_inset_frame)
             self._tog_live_feedback.set_checked(prof.verify_live_feedback)
             self._draw_rect_bar.setVisible(prof.draw_rect is not None)
@@ -1209,6 +1237,8 @@ class MainWindow(QMainWindow):
             self._tog_safe.set_checked(self._render_cfg.respect_safe_zones)
             self._tog_lineart_pass.set_checked(self._render_cfg.add_lineart_pass)
             self._tog_clean_light_bg.set_checked(self._render_cfg.clean_light_bg)
+            self._tog_under_sketch.set_checked(self._render_cfg.add_under_sketch)
+            self._tog_human_pacing.set_checked(bool(getattr(self._timing, "human_pacing", True)))
 
             # Expert tab: timing & profile
             self._seg_color_mode.set_value(prof.color_mode)
@@ -1391,6 +1421,8 @@ class MainWindow(QMainWindow):
         fresh.safe_inset_frame = self._render_cfg.safe_inset_frame
         fresh.add_lineart_pass = self._render_cfg.add_lineart_pass
         fresh.clean_light_bg = self._render_cfg.clean_light_bg
+        fresh.drawing_order = self._render_cfg.drawing_order
+        fresh.add_under_sketch = self._render_cfg.add_under_sketch
         self._render_cfg = fresh
         self._sync_all_controls_from_state()
         self._schedule_render()
@@ -1400,6 +1432,18 @@ class MainWindow(QMainWindow):
             return
         self._render_cfg.engine_mode = engine  # type: ignore[assignment]
         self._schedule_render()
+
+    def _on_drawing_order_changed(self, order: str) -> None:
+        if self._syncing_controls:
+            return
+        self._render_cfg.drawing_order = order  # type: ignore[assignment]
+        self._schedule_render()
+
+    def _on_human_pacing_toggled(self, checked: bool) -> None:
+        if self._syncing_controls:
+            return
+        self._timing.human_pacing = bool(checked)
+        self._update_telemetry()
 
     def _on_safe_inset_toggled(self, checked: bool) -> None:
         if self._syncing_controls:
@@ -1434,6 +1478,7 @@ class MainWindow(QMainWindow):
         self._render_cfg.respect_safe_zones = self._tog_safe.is_checked()
         self._render_cfg.add_lineart_pass = self._tog_lineart_pass.is_checked()
         self._render_cfg.clean_light_bg = self._tog_clean_light_bg.is_checked()
+        self._render_cfg.add_under_sketch = self._tog_under_sketch.is_checked()
 
         prof = self.active_profile()
         prof.use_bucket_bg = self._render_cfg.use_bucket_bg
@@ -1446,7 +1491,9 @@ class MainWindow(QMainWindow):
             return
         preset = TIMING_PRESETS.get(key)
         if preset is not None:
+            keep_pace = bool(getattr(self._timing, "human_pacing", True))
             self._timing = deepcopy(preset)
+            self._timing.human_pacing = keep_pace
             self._sync_all_controls_from_state()
             self._update_telemetry()
 
