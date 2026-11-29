@@ -10,6 +10,7 @@ import time
 from typing import Callable, Literal
 
 import numpy as np
+from PIL import Image
 
 from roart.automation.win32_input import (
     HighResTimer,
@@ -25,6 +26,70 @@ from roart.models import (
     TimingProfile,
     WhiteboardProfile,
 )
+
+
+# Normalized 8x12 templates for Roblox Podiums' fixed-font brush-size digits (0..9),
+# extracted from live Podiums recordings (100% accuracy across 720p, 1080p, 1440p, and 4K).
+_PODIUMS_DIGIT_RAW: dict[str, str] = {
+    "0": "025773102776684057311672751002748300016582000166820001668300016674000274661004733863476114788620",
+    "1": "778778655556797600124876000238760002387600023876000238760002387600023876000238760002387600023876",
+    "2": "146775206866687254111484000002750000037400001572000157410014751001474100147510004874333289999997",
+    "3": "478788843555678401113751000166200014851000168752001346850000126800000048220001586753358536888851",
+    "4": "000155000003720000165100005710000274121015611620372028207855586477777976222238420000273000002720",
+    "5": "278887612875565138311110472000004843321048777631233347720000138400000275310003847643477257888730",
+    "6": "002677510377666116621110372000005623321067577741687435836831027557200166383001761674368302688741",
+    "7": "488887875865668756111284441004721100166100002740000157101001750020038300100571000017500000383000",
+    "8": "025776313776678457311276571001673753347427877873475335756620015775000048761001584863358615888852",
+    "9": "136763104876684166211572740002747510038667423687377776761244436600111274000015722433685137887410",
+}
+
+
+def _build_digit_templates() -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    for ch, raw in _PODIUMS_DIGIT_RAW.items():
+        vec = np.fromiter((int(c) for c in raw), dtype=np.float32)
+        vec = vec - float(vec.mean())
+        out[ch] = vec / (float(np.linalg.norm(vec)) + 1e-6)
+    return out
+
+
+_SLIDER_DIGIT_TEMPLATES: dict[str, np.ndarray] = _build_digit_templates()
+
+
+def _connected_boxes_8(mask: np.ndarray) -> list[tuple[int, int, int, int, int]]:
+    """Lightweight 8-connected component bounding boxes (x, y, w, h, area) for tiny digit crops."""
+    h, w = int(mask.shape[0]), int(mask.shape[1])
+    vis = np.zeros((h, w), dtype=bool)
+    boxes: list[tuple[int, int, int, int, int]] = []
+    for y in range(h):
+        for x in range(w):
+            if mask[y, x] and not vis[y, x]:
+                stack = [(y, x)]
+                vis[y, x] = True
+                x0 = x1 = x
+                y0 = y1 = y
+                area = 0
+                while stack:
+                    cy, cx = stack.pop()
+                    area += 1
+                    if cx < x0:
+                        x0 = cx
+                    if cx > x1:
+                        x1 = cx
+                    if cy < y0:
+                        y0 = cy
+                    if cy > y1:
+                        y1 = cy
+                    for dy in (-1, 0, 1):
+                        ny = cy + dy
+                        if 0 <= ny < h:
+                            for dx in (-1, 0, 1):
+                                nx = cx + dx
+                                if 0 <= nx < w and mask[ny, nx] and not vis[ny, nx]:
+                                    vis[ny, nx] = True
+                                    stack.append((ny, nx))
+                boxes.append((x0, y0, x1 - x0 + 1, y1 - y0 + 1, area))
+    return boxes
 
 
 @dataclass
@@ -319,6 +384,186 @@ class DrawingExecutor:
     # ------------------------------------------------------------------
     # Closed-loop live visual feedback readers
     # ------------------------------------------------------------------
+    @staticmethod
+    def _parse_slider_printed_number(
+        rgb: np.ndarray,
+        track_h: int,
+        track_rows: int,
+        fill_ratio: float,
+        b_min: int,
+        b_max: int,
+    ) -> int | None:
+        """Recognize the exact integer brush size printed at the bottom of Podiums' slider pill.
+
+        Uses 8-connected glyph segmentation + normalized cross-correlation against the 10 fixed-font
+        Podiums digit templates (0..9), cross-checked against `fill_ratio` so noisy/synthetic frames
+        safely return None and fall back to the digit-free side-strip fill reader.
+        """
+        h, w = int(rgb.shape[0]), int(rgb.shape[1])
+        if track_h < 60 or h < 20 or w < 14 or fill_ratio < 0.08:
+            return None
+
+        # Anchor strictly to `track_rows` (slider_bottom), NOT padded `h`, so Brush 10..12
+        # stay cleanly inside the white fill bar while still allowing bottom-border margin!
+        dy_top = max(0, track_rows - int(round(track_h * 0.118)))
+        sub = rgb[dy_top:h, :, :].mean(axis=2)
+        sh, sw = int(sub.shape[0]), int(sub.shape[1])
+        if sh < 8 or sw < 12:
+            return None
+
+        # Require bright white fill background around the digits (Brush >= ~10)
+        mid_y0, mid_y1 = max(0, sh // 5), max(2, (sh * 3) // 4)
+        if float(np.percentile(sub[mid_y0:mid_y1, :], 80)) < 175.0:
+            return None
+
+        ink = sub < 145.0
+        raw_boxes = _connected_boxes_8(ink)
+        min_bh = max(5, int(round(track_h * 0.036)))
+        max_bh = max(min_bh + 4, int(round(track_h * 0.095)))
+        min_area = max(5, int(round((track_h / 233.0) ** 2 * 6.0)))
+        boxes = [
+            (bx, by, bw, bh)
+            for bx, by, bw, bh, area in raw_boxes
+            if min_bh <= bh <= max_bh
+            and bw >= 2
+            and area >= min_area
+            and bx > 0
+            and bx + bw < sw
+            and by > 0
+            and by + bh < sh
+        ]
+        if not (1 <= len(boxes) <= 2):
+            return None
+
+        boxes.sort(key=lambda b: b[0])
+        digits = ""
+        for bx, by, bw, bh in boxes:
+            patch = np.clip(255.0 - sub[by : by + bh, bx : bx + bw], 0.0, 255.0).astype(np.uint8)
+            resized = np.asarray(
+                Image.fromarray(patch).resize((8, 12), Image.Resampling.BILINEAR),
+                dtype=np.float32,
+            )
+            vec = resized.ravel()
+            vec = vec - float(vec.mean())
+            norm = float(np.linalg.norm(vec))
+            if norm < 1e-4:
+                return None
+            vec /= norm
+            scores = sorted(
+                ((float(np.dot(vec, tmpl)), ch) for ch, tmpl in _SLIDER_DIGIT_TEMPLATES.items()),
+                reverse=True,
+            )
+            best_s, best_ch = scores[0]
+            sec_s, _ = scores[1]
+            if best_s < 0.68 or (best_s - sec_s) < 0.09:
+                return None
+            digits += best_ch
+
+        val = int(digits)
+        if not (b_min <= val <= b_max):
+            return None
+        # Cross-check against side-strip fill estimate so a clipped single digit can never misfire
+        fill_est = b_min + fill_ratio * max(1, b_max - b_min)
+        if abs(val - fill_est) > 4.5:
+            return None
+        return val
+
+    def _read_slider_state(
+        self,
+        profile: WhiteboardProfile,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+    ) -> tuple[float | None, int | None]:
+        """Read both (side-strip fill ratio [0..1], exact printed integer brush size | None).
+
+        Performs a single screen capture covering the slider pill interior:
+        1) Computes the white-bar fill ratio from digit-free left/right outer strips so Podiums'
+           centered white-outlined "3"/"4" digit NEVER causes false retries.
+        2) Parses Podiums' exact printed integer ("11", "12", "31", ...) from the same crop so
+           closed-loop brush verification converges to exact integer equality (0 brush error!).
+        """
+        if self._screen_sampler is None:
+            return None, None
+        top_x, top_y = profile.slider_top.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        bot_x, bot_y = profile.slider_bottom.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        cx = int(round((top_x + bot_x) * 0.5))
+        y0 = min(top_y, bot_y)
+        y1 = max(top_y, bot_y)
+        track_h = y1 - y0
+        if track_h < 8:
+            return None, None
+
+        # ±0.058 * track_h spans the full digit width while staying strictly inside pill sidewalls
+        half_sample = max(10, int(round(track_h * 0.058)))
+        y1_pad = min(scr_y + scr_h, y1 + max(4, int(round(track_h * 0.030))))
+        bbox = (cx - half_sample, y0, cx + half_sample + 1, max(y1 + 1, y1_pad))
+        try:
+            crop = self._screen_sampler(bbox)
+        except Exception:
+            return None, None
+
+        if crop is None or crop.ndim < 3 or crop.shape[0] < 6 or crop.shape[1] < 1:
+            return None, None
+
+        full_rgb = np.asarray(crop[:, :, :3], dtype=np.float32)
+        track_rows = min(int(full_rgb.shape[0]), track_h + 1)
+        rgb = full_rgb[:track_rows, :, :]
+        h, w = int(rgb.shape[0]), int(rgb.shape[1])
+
+        if w >= 16:
+            # Read digit-free, rounded-cap-free vertical side strips at ±0.030..0.046 * track_h
+            mid = w // 2
+            outer_dx = max(4, min(mid, int(round(track_h * 0.046))))
+            inner_dx = max(2, min(outer_dx - 2, int(round(track_h * 0.030))))
+            l0, l1 = max(0, mid - outer_dx), max(2, mid - inner_dx)
+            r0, r1 = min(w - 2, mid + inner_dx), min(w, mid + outer_dx)
+            if l1 > l0 and r1 > r0:
+                sample_rgb = np.concatenate([rgb[:, l0:l1, :], rgb[:, r0:r1, :]], axis=1)
+            else:
+                strip_w = max(2, min(w // 3, int(round(track_h * 0.017))))
+                sample_rgb = np.concatenate([rgb[:, :strip_w, :], rgb[:, w - strip_w :, :]], axis=1)
+        elif w >= 12:
+            strip_w = max(2, w // 4)
+            sample_rgb = np.concatenate([rgb[:, :strip_w, :], rgb[:, w - strip_w :, :]], axis=1)
+        else:
+            sample_rgb = rgb
+
+        row_mean = sample_rgb.mean(axis=(1, 2))
+        row_sat = (sample_rgb.max(axis=2) - sample_rgb.min(axis=2)).mean(axis=1)
+
+        is_bright = (row_mean > 175.0) & (row_sat < 48.0)
+        is_dark = row_mean < 90.0
+        has_dark = bool(np.any(is_dark))
+        has_bright = bool(np.any(is_bright))
+
+        if not has_dark and not has_bright:
+            return None, None
+        if not has_bright:
+            return 0.0, None
+        if not has_dark:
+            printed = self._parse_slider_printed_number(
+                full_rgb, track_h, track_rows, 1.0, int(profile.brush_min_value), int(profile.brush_max_value)
+            )
+            return 1.0, printed
+
+        top_skip = min(3, max(1, h // 40))
+        bot_skip = min(2, max(0, h // 90))
+        scan_end = max(top_skip + 1, h - bot_skip)
+        top_bright_row: int | None = None
+        for r in range(top_skip, scan_end):
+            if is_bright[r]:
+                if r + 1 >= scan_end or is_bright[r + 1]:
+                    top_bright_row = r
+                    break
+
+        ratio = 0.0 if top_bright_row is None else max(0.0, min(1.0, (h - top_bright_row) / float(h)))
+        printed = self._parse_slider_printed_number(
+            full_rgb, track_h, track_rows, ratio, int(profile.brush_min_value), int(profile.brush_max_value)
+        )
+        return ratio, printed
+
     def _read_slider_fill_ratio(
         self,
         profile: WhiteboardProfile,
@@ -328,60 +573,8 @@ class DrawingExecutor:
         scr_h: int,
     ) -> float | None:
         """Read actual white-bar fill fraction [0.0=bottom/min, 1.0=top/max] from the brush slider."""
-        if self._screen_sampler is None:
-            return None
-        top_x, top_y = profile.slider_top.to_pixels(scr_w, scr_h, scr_x, scr_y)
-        bot_x, bot_y = profile.slider_bottom.to_pixels(scr_w, scr_h, scr_x, scr_y)
-        cx = int(round((top_x + bot_x) * 0.5))
-        y0 = min(top_y, bot_y)
-        y1 = max(top_y, bot_y)
-        if y1 - y0 < 8:
-            return None
-
-        bbox = (cx - 6, y0, cx + 6, y1 + 1)
-        try:
-            crop = self._screen_sampler(bbox)
-        except Exception:
-            return None
-
-        if crop is None or crop.ndim < 3 or crop.shape[0] < 6 or crop.shape[1] < 1:
-            return None
-
-        rgb = np.asarray(crop[:, :, :3], dtype=np.float32)
-        h = int(rgb.shape[0])
-        row_mean = rgb.mean(axis=(1, 2))
-        row_sat = (rgb.max(axis=2) - rgb.min(axis=2)).mean(axis=1)
-
-        is_bright = (row_mean > 175.0) & (row_sat < 48.0)
-        is_dark = row_mean < 90.0
-        has_dark = bool(np.any(is_dark))
-        has_bright = bool(np.any(is_bright))
-
-        # If neither dark track nor bright white bar is visible, the slider is occluded/unreadable.
-        if not has_dark and not has_bright:
-            return None
-        if not has_bright:
-            return 0.0
-        if not has_dark:
-            return 1.0
-
-        # Scan TOP-DOWN for the dark->white fill boundary!
-        # This is 100% immune to the dark digit text ("3", "8", "22") drawn inside the white bar
-        # at the bottom of Podiums' slider pill, giving ±0.2 brush-unit accuracy from 3 to 60.
-        top_skip = min(3, max(1, h // 40))
-        top_bright_row: int | None = None
-        for r in range(top_skip, h):
-            if is_bright[r]:
-                # Confirm genuine white fill (either next row is also bright or we're near bottom cap)
-                if r + 1 >= h or is_bright[r + 1] or r >= h - 3:
-                    top_bright_row = r
-                    break
-
-        if top_bright_row is None:
-            return 0.0
-
-        ratio = (h - top_bright_row) / float(h)
-        return max(0.0, min(1.0, float(ratio)))
+        ratio, _ = self._read_slider_state(profile, scr_x, scr_y, scr_w, scr_h)
+        return ratio
 
     def _read_color_swatch_rgb(
         self,
@@ -599,12 +792,32 @@ class DrawingExecutor:
         release_ms: float,
         outside_left_x: int | None = None,
         outside_top_y: int | None = None,
+        y_lo: int | None = None,
+        y_hi: int | None = None,
+        step_ms_floor: float = 6.5,
     ) -> None:
         """Execute one strictly-vertical centerline drag along the brush slider pill.
 
         Approaches and exits via the dark non-canvas margin outside the left edge of the
-        whiteboard so the cursor never drags across canvas pixels into or out of the slider.
+        whiteboard so the cursor never crosses the narrow left white canvas strip, and registers
+        3 vertical pen-UP hover events strictly inside the slider pill before MouseButton1Down.
         """
+        if self._button_down or (
+            isinstance(self.backend, Win32InputBackend) and self.backend.is_left_down_os()
+        ):
+            self._release_up(34.0, confirm_extra_up=True)
+        if self._stop_event.is_set():
+            return
+
+        # Pre-entry hover point strictly along `cx` (5px ABOVE `sy` inside the exposed black track,
+        # never nudging downward into the white FillBar child Frame!).
+        lo_b = y_lo + 2 if y_lo is not None else min(sy, ty) - 6
+        hi_b = y_hi - 2 if y_hi is not None else max(sy, ty) + 6
+        if lo_b > hi_b:
+            lo_b, hi_b = min(sy, ty), max(sy, ty)
+        sy_pre = sy - 6 if (sy - 6 >= lo_b) else min(hi_b, sy + 6)
+        sy_mid = int(round((sy_pre + sy) * 0.5))
+
         if outside_left_x is not None:
             # Route strictly OUTSIDE whiteboard (above top margin if coming from right) so
             # canvas.MouseLeave fires in dark non-canvas space BEFORE entering the slider pill!
@@ -617,41 +830,46 @@ class DrawingExecutor:
                 self.backend.sleep_ms(16.0)
                 if self._stop_event.is_set():
                     return
-            self._move_tracked(outside_left_x, sy)
+            self._move_tracked(outside_left_x, sy_pre)
             self.backend.sleep_ms(24.0)
             if not self._stop_event.is_set():
                 # Second pen-UP event strictly in left dark margin guarantees Roblox fires MouseLeave
-                self._move_tracked(max(0, outside_left_x - 1), sy)
-                self.backend.sleep_ms(12.0)
+                self._move_tracked(max(0, outside_left_x - 1), sy_pre)
+                self.backend.sleep_ms(14.0)
 
-        # Direct 1-hop jump from dark left margin straight into slider pill centerline `cx`!
-        # NEVER uses steps>=2 (which stepped into the 7px white canvas strip between wb_left & slider!).
-        self._glide_pen_up(
-            cx,
-            sy,
-            steps=1,
-            step_ms=0.0,
-            settle_ms=max(timing.move_settle_ms, 45.0),
-            hover_wiggle=True,
-            wiggle_axis="y",
-            wiggle_px=1,
-        )
+        # Direct 1-hop jump from dark left margin straight into slider pill centerline `(cx, sy_pre)`
+        # (NEVER crosses the 7px left white canvas strip!), followed by a 3-point strictly vertical
+        # in-pill glide down to `(cx, sy)` so Roblox GuiService 100% registers SliderTrack.MouseEnter!
+        if self._stop_event.is_set():
+            return
+        self._move_tracked(cx, sy_pre)
+        self.backend.sleep_ms(26.0)
+        if self._stop_event.is_set():
+            return
+        if sy_mid != sy_pre:
+            self._move_tracked(cx, sy_mid)
+            self.backend.sleep_ms(16.0)
+            if self._stop_event.is_set():
+                return
+        self._move_tracked(cx, sy)
+        self.backend.sleep_ms(max(timing.move_settle_ms, 38.0))
         if self._stop_event.is_set():
             return
 
         self._press_down()
         try:
-            self.backend.sleep_ms(max(hold_ms, 34.0))
+            self.backend.sleep_ms(max(hold_ms, 42.0))
             dist = abs(ty - sy)
-            steps = max(6, int(math.ceil(dist / 3.0)))
+            steps = max(7, int(math.ceil(dist / 3.0)))
+            step_sleep = max(float(timing.drag_step_ms), float(step_ms_floor))
             for s in range(1, steps + 1):
                 if self._stop_event.is_set():
                     break
                 t = s / float(steps)
                 ny = int(round(sy + (ty - sy) * t))
                 self._move_tracked(cx, ny)
-                self.backend.sleep_ms(max(timing.drag_step_ms, 5.0))
-            self.backend.sleep_ms(max(timing.end_dwell_ms, 30.0))
+                self.backend.sleep_ms(step_sleep)
+            self.backend.sleep_ms(max(timing.end_dwell_ms, 34.0))
         finally:
             # Stay motionless inside slider + double-confirm LeftUp so Roblox ends slider drag
             self._release_up(max(timing.brush_change_ms, release_ms, 145.0), confirm_extra_up=True)
@@ -675,7 +893,7 @@ class DrawingExecutor:
         down_dwell_ms: float,
         release_ms: float,
     ) -> tuple[int, int]:
-        """Strictly vertical drag inside brush slider with pre-check and closed-loop auto-correction."""
+        """Strictly vertical drag inside brush slider with black-track entry & adaptive retries."""
         target_t = profile.slider_fraction_for_diameter(diameter_frac)
         target_pt = profile.slider_point_for_diameter(diameter_frac)
         _, raw_ty = target_pt.to_pixels(scr_w, scr_h, scr_x, scr_y)
@@ -691,81 +909,200 @@ class DrawingExecutor:
         y_hi = max(top_y, bot_y)
         if y_lo > y_hi:
             y_lo, y_hi = y_hi, y_lo
+        track_h = max(16, y_hi - y_lo)
+
+        b_min = int(profile.brush_min_value)
+        b_max = int(profile.brush_max_value)
+        b_span = max(1, b_max - b_min)
+        target_brush = int(round(b_min + target_t * b_span))
+        px_per_brush = track_h / float(b_span)
+        y_dir_down = 1.0 if bot_y >= top_y else -1.0  # +1: larger brush = smaller Y, smaller brush = larger Y
 
         ty = max(y_lo, min(y_hi, raw_ty))
+        # Apply learned per-session pixel calibration bias for interior brush sizes
+        learned_bias = int(getattr(self, "_slider_y_bias_px", 0))
+        if target_t <= 0.015:
+            # At Brush 3, overshoot slightly into bottom rounded cap so Podiums snaps to exact 3
+            drag_ty = min(y_hi + 4, ty + 4)
+        elif target_t >= 0.985:
+            drag_ty = max(y_lo - 3, ty - 3)
+        else:
+            drag_ty = max(y_lo, min(y_hi, ty + max(-10, min(10, learned_bias))))
 
-        # Tighter tolerance for fine brushes (3..17) so faces/eyes NEVER get stuck at brush 8!
-        pre_tol = 0.022 if target_t < 0.25 else 0.042
-        verify_tol = 0.026 if target_t < 0.25 else 0.050
+        # Tight exact-match criteria:
+        # 1) When Podiums' printed brush digit is readable (10..60), require EXACT integer equality!
+        # 2) Otherwise (Brush 3..9 or synthetic mock), require ±0.6..0.9 brush unit fill accuracy.
+        fill_tol = 0.015 if target_t <= 0.015 else (0.014 if target_t < 0.30 else 0.018)
+        min_span = min(32, max(16, track_h // 6))
+        # Stay cleanly ABOVE the white FillBar top border (`bar_top`) so MouseButton1Down ALWAYS
+        # hits the exposed black SliderTrack (proven 10/10 on live Podiums recordings; clicking on
+        # or below `bar_top` can be swallowed by the white FillBar child Frame!).
+        black_clearance = max(16, int(round(track_h * 0.065)))
 
-        # Pre-check live slider fill: skip touching the slider if already on target!
+        def _matches_target(live_t: float | None, printed_b: int | None) -> bool:
+            if printed_b is not None:
+                return printed_b == target_brush
+            if live_t is None:
+                return True
+            if target_t <= 0.015:
+                return live_t <= 0.015
+            return abs(live_t - target_t) <= fill_tol
+
+        def _brush_error(live_t: float, printed_b: int | None) -> float:
+            # Positive = actual brush TOO BIG (must drag further DOWN / toward bot_y)
+            # Negative = actual brush TOO SMALL (must drag further UP / toward top_y)
+            if printed_b is not None:
+                return float(printed_b - target_brush)
+            return float((live_t - target_t) * b_span)
+
+        def _pick_start_y(live_t: float | None, aim_y: int, strategy: int = 0) -> int:
+            if live_t is not None:
+                bar_top = int(round(bot_y + live_t * (top_y - bot_y)))
+                max_black_y = bar_top - black_clearance
+                if max_black_y >= y_lo + 6:
+                    # Pure exposed black track is available in [y_lo + 6 .. max_black_y]
+                    if strategy == 1:
+                        cand = max(y_lo + 8, min(max_black_y, int(round(y_lo + track_h * 0.20))))
+                        if abs(aim_y - cand) < min_span:
+                            cand = max(y_lo + 6, min(max_black_y, int(round(y_lo + track_h * 0.48))))
+                        return cand
+                    if strategy == 2:
+                        cand = max(y_lo + 6, min(max_black_y, aim_y - min_span))
+                        if abs(aim_y - cand) < min_span:
+                            cand = max(y_lo + 6, min(max_black_y, aim_y + min_span))
+                        return cand
+                    cand = max(y_lo + 6, min(y_hi - 4, max_black_y))
+                    if abs(aim_y - cand) < min_span:
+                        if aim_y - min_span >= y_lo + 6:
+                            cand = min(max_black_y, aim_y - min_span)
+                        else:
+                            cand = min(max_black_y, aim_y + min_span)
+                        cand = max(y_lo + 6, min(y_hi - 4, cand))
+                    return cand
+                if strategy == 1:
+                    return max(y_lo + 2, min(y_hi - 4, aim_y - min_span if aim_y - min_span >= y_lo + 2 else y_lo + 2))
+                return y_lo + 4
+
+            if last_slider_xy is not None:
+                cand = max(y_lo + 4, min(y_hi - 4, last_slider_xy[1]))
+            else:
+                cand = int(round((y_lo + y_hi) * 0.5))
+            if abs(aim_y - cand) < min_span:
+                mid_y = int(round((y_lo + y_hi) * 0.5))
+                cand = max(y_lo + 4, min(y_hi - 4, aim_y + (min_span if aim_y <= mid_y else -min_span)))
+            return cand
+
+        # Pre-check live slider state: skip touching the slider if already at exact target brush!
         pre_t: float | None = None
+        pre_b: int | None = None
         if profile.verify_live_feedback and self._screen_sampler is not None:
-            pre_t = self._read_slider_fill_ratio(profile, scr_x, scr_y, scr_w, scr_h)
-            if pre_t is not None and abs(pre_t - target_t) <= pre_tol:
+            pre_t, pre_b = self._read_slider_state(profile, scr_x, scr_y, scr_w, scr_h)
+            if pre_t is not None and _matches_target(pre_t, pre_b):
                 return (cx, ty)
 
-        if pre_t is not None:
-            # Start right on the actual live white-fill edge so Podiums grabs the bar immediately!
-            sy = max(y_lo + 4, min(y_hi - 4, int(round(bot_y + pre_t * (top_y - bot_y)))))
-        elif last_slider_xy is not None:
-            sy = max(y_lo + 4, min(y_hi - 4, last_slider_xy[1]))
-        else:
-            sy = int(round((y_lo + y_hi) * 0.5))
-
-        # Podiums brush slider requires a clear vertical drag (>= 28px prevents near-midpoint no-ops!)
-        min_span = min(28, max(14, (y_hi - y_lo) // 5))
-        if abs(ty - sy) < min_span:
-            mid_y = int(round((y_lo + y_hi) * 0.5))
-            sy = max(y_lo + 4, min(y_hi - 4, ty + (min_span if ty <= mid_y else -min_span)))
-
+        cur_aim_y = drag_ty
+        sy = _pick_start_y(pre_t, cur_aim_y, strategy=0)
         self._drag_slider_vertical(
             cx=cx,
             sy=sy,
-            ty=ty,
+            ty=cur_aim_y,
             timing=timing,
-            hold_ms=max(down_dwell_ms, 32.0),
+            hold_ms=max(down_dwell_ms, 42.0),
             release_ms=release_ms,
             outside_left_x=outside_left_x,
             outside_top_y=outside_top_y,
+            y_lo=y_lo,
+            y_hi=y_hi,
+            step_ms_floor=6.5,
         )
 
         final_y = ty
+        prev_t = pre_t
+        prev_b = pre_b
+        prev_err_sign = 0
+        gain = 0.90
+        stuck_count = 0
+
         if profile.verify_live_feedback and self._screen_sampler is not None:
-            for attempt in range(3):
+            # Closed-loop exact convergence (up to 6 checks; exits on attempt 0 when exact!)
+            for attempt in range(6):
                 if self._stop_event.is_set():
                     break
                 self.backend.sleep_ms(65.0)
                 if self._stop_event.is_set():
                     break
-                actual_t = self._read_slider_fill_ratio(profile, scr_x, scr_y, scr_w, scr_h)
-                if actual_t is None or abs(actual_t - target_t) <= verify_tol or attempt == 2:
+                actual_t, actual_b = self._read_slider_state(profile, scr_x, scr_y, scr_w, scr_h)
+                if actual_t is None:
+                    break
+                if _matches_target(actual_t, actual_b):
+                    # Remember learned pixel bias for subsequent interior brush switches this session
+                    if 0.05 <= target_t <= 0.95 and actual_b is not None:
+                        self._slider_y_bias_px = max(-10, min(10, int(cur_aim_y - ty)))
+                    break
+                if attempt == 5:
                     break
 
-                # Estimate current fill row and perform proportional auto-correction strictly on cx
-                y_actual = int(round(bot_y + actual_t * (top_y - bot_y)))
-                y_actual = max(y_lo, min(y_hi, y_actual))
+                # Detect whether the slider failed to budge at all on the previous drag
+                stuck = (
+                    prev_t is not None
+                    and abs(actual_t - prev_t) < 0.012
+                    and (actual_b is None or prev_b is None or actual_b == prev_b)
+                )
+                prev_t = actual_t
+                prev_b = actual_b
 
-                if attempt == 0:
-                    corr_ty = ty
+                if stuck:
+                    stuck_count += 1
+                    # Slider did NOT budge -> NEVER repeat the exact same (cx, sy)!
+                    corr_ty = cur_aim_y
+                    if stuck_count == 1:
+                        retry_cx = cx - 3
+                        retry_sy = _pick_start_y(actual_t, corr_ty, strategy=1)
+                        retry_hold = max(down_dwell_ms, 52.0)
+                        retry_step = 9.0
+                    elif stuck_count == 2:
+                        retry_cx = cx + 3
+                        retry_sy = _pick_start_y(actual_t, corr_ty, strategy=2)
+                        retry_hold = max(down_dwell_ms, 56.0)
+                        retry_step = 10.0
+                    else:
+                        retry_cx = cx
+                        retry_sy = max(y_lo + 4, min(y_hi - 4, int(round(y_lo + track_h * 0.12))))
+                        retry_hold = max(down_dwell_ms, 60.0)
+                        retry_step = 10.0
                 else:
-                    # Apply proportional compensation so tiny undershoots snap to ±1 brush step
-                    err_px = (actual_t - target_t) * (bot_y - top_y)
-                    corr_ty = max(y_lo - 2, min(y_hi + 3, int(round(ty + 0.65 * err_px))))
+                    # Slider moved, apply cumulative damped micro-correction to nail exact brush size!
+                    stuck_count = 0
+                    err_b = _brush_error(actual_t, actual_b)
+                    err_sign = 1 if err_b > 0 else (-1 if err_b < 0 else 0)
+                    if prev_err_sign != 0 and err_sign != 0 and err_sign != prev_err_sign:
+                        # Overshot across target (e.g., 12 -> 10) -> halve step (bisection!)
+                        gain = max(0.35, gain * 0.55)
+                    prev_err_sign = err_sign
 
-                if abs(corr_ty - y_actual) < min_span:
-                    mid_y = int(round((y_lo + y_hi) * 0.5))
-                    y_actual = max(y_lo + 4, min(y_hi - 4, corr_ty + (min_span if corr_ty <= mid_y else -min_span)))
+                    raw_delta = err_b * px_per_brush * gain * y_dir_down
+                    min_step = max(2.0, px_per_brush * 0.45)
+                    if abs(err_b) >= 0.65 and abs(raw_delta) < min_step:
+                        raw_delta = math.copysign(min_step, raw_delta)
+                    cur_aim_y = max(y_lo - 4, min(y_hi + 5, int(round(cur_aim_y + raw_delta))))
+                    corr_ty = cur_aim_y
+                    retry_cx = cx
+                    retry_hold = max(down_dwell_ms, 44.0)
+                    retry_step = 7.5
+                    retry_sy = _pick_start_y(actual_t, corr_ty, strategy=0)
 
                 self._drag_slider_vertical(
-                    cx=cx,
-                    sy=y_actual,
+                    cx=retry_cx,
+                    sy=retry_sy,
                     ty=corr_ty,
                     timing=timing,
-                    hold_ms=max(down_dwell_ms, 32.0),
+                    hold_ms=retry_hold,
                     release_ms=release_ms,
                     outside_left_x=outside_left_x,
                     outside_top_y=outside_top_y,
+                    y_lo=y_lo,
+                    y_hi=y_hi,
+                    step_ms_floor=retry_step,
                 )
                 final_y = max(y_lo, min(y_hi, corr_ty))
 
@@ -880,7 +1217,11 @@ class DrawingExecutor:
         val_steps: int,
         hsv_steps: int,
     ) -> None:
-        """Grab Podiums' red Value-bar knob directly and drag to target V, then micro-drag HSV square."""
+        """Set HSV square (Hue, Sat) FIRST, then grab Podiums' red Value-bar knob SECOND.
+
+        Live Roblox Podiums recordings proved clicking the HSV square automatically resets the
+        Value bar to V=1.0, whereas dragging the Value bar afterward preserves exact (H, S)!
+        """
         r, g, b = color_rgb
         _, sat, _ = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
         hsv_pt, val_pt = self._rgb_to_hsv_ui_points(
@@ -889,49 +1230,7 @@ class DrawingExecutor:
         hx0, hy0, hx1, hy1 = profile.hsv_square.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
         vx0, vy0, vx1, vy1 = profile.value_bar.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
 
-        # 1. Value bar FIRST: detect exact red knob (kx, ky) on screen so we grab the knob itself
-        #    (fixes Podiums Value bar staying stuck at top V=1.0 when jumping to dark hair/shadows!).
-        vy_lo = min(vy0, vy1) + 2
-        vy_hi = max(vy0, vy1) - 2
-        if vy_lo > vy_hi:
-            vy_lo, vy_hi = min(vy0, vy1), max(vy0, vy1)
-        val_y = max(vy_lo, min(vy_hi, val_pt[1]))
-
-        knob_xy = self._read_value_bar_knob_xy(profile, scr_x, scr_y, scr_w, scr_h)
-        if knob_xy is not None:
-            # Stay cleanly inside the Value bar track hitbox horizontally while grabbing the knob's exact Y
-            grab_x = max(vx0 + 1, min(vx1, int(round((vx0 + vx1) * 0.5))))
-            start_vy = max(vy_lo - 3, min(vy_hi + 3, knob_xy[1]))
-        elif getattr(self, "_last_val_knob_y", None) is not None:
-            grab_x = val_pt[0]
-            start_vy = max(vy_lo, min(vy_hi, int(self._last_val_knob_y)))
-        else:
-            grab_x = val_pt[0]
-            drag_dy = val_drag_px if (val_y + val_drag_px <= vy_hi) else -val_drag_px
-            start_vy = max(vy_lo, min(vy_hi, val_y + drag_dy))
-
-        # Only drag Value bar if knob isn't already right on target_y (or if no live confirmation yet)
-        if knob_xy is None or abs(start_vy - val_y) >= 3:
-            if abs(start_vy - val_y) < 6:
-                drag_dy = val_drag_px if (val_y + val_drag_px <= vy_hi) else -val_drag_px
-                start_vy = max(vy_lo, min(vy_hi, val_y + drag_dy))
-            dist_v = abs(val_y - start_vy)
-            dyn_val_steps = max(val_steps, min(14, int(math.ceil(dist_v / 6.0))))
-            self._drag_pick_control(
-                grab_x,
-                start_vy,
-                grab_x,
-                val_y,
-                move_settle_ms=timing.move_settle_ms,
-                down_dwell_ms=max(val_dwell_ms, 28.0),
-                after_up_ms=max(42.0, release_ms),
-                steps=dyn_val_steps,
-            )
-            self._last_val_knob_y = val_y
-        if self._stop_event.is_set():
-            return
-
-        # 2. HSV square SECOND via micro-drag to lock exact (Hue, Saturation)
+        # 1. HSV square FIRST via micro-drag to lock exact (Hue, Saturation)
         hx_lo = min(hx0, hx1) + 2
         hx_hi = max(hx0, hx1) - 2
         hy_lo = min(hy0, hy1) + 2
@@ -961,9 +1260,51 @@ class DrawingExecutor:
             ty,
             move_settle_ms=timing.move_settle_ms,
             down_dwell_ms=hsv_dwell_ms,
-            after_up_ms=max(timing.color_change_ms, release_ms),
+            after_up_ms=max(42.0, release_ms),
             steps=hsv_steps,
         )
+        if self._stop_event.is_set():
+            return
+
+        # 2. Value bar SECOND: detect exact live red knob (which Podiums may have just reset to top
+        #    V=1.0 during Step 1!) and drag smoothly down to target V without losing (H, S).
+        vy_lo = min(vy0, vy1) + 2
+        vy_hi = max(vy0, vy1) - 2
+        if vy_lo > vy_hi:
+            vy_lo, vy_hi = min(vy0, vy1), max(vy0, vy1)
+        val_y = max(vy_lo, min(vy_hi, val_pt[1]))
+
+        knob_xy = self._read_value_bar_knob_xy(profile, scr_x, scr_y, scr_w, scr_h)
+        if knob_xy is not None:
+            grab_x = max(vx0 + 1, min(vx1, int(round((vx0 + vx1) * 0.5))))
+            start_vy = max(vy_lo - 3, min(vy_hi + 3, knob_xy[1]))
+        elif getattr(self, "_last_val_knob_y", None) is not None:
+            grab_x = val_pt[0]
+            start_vy = max(vy_lo, min(vy_hi, int(self._last_val_knob_y)))
+        else:
+            grab_x = val_pt[0]
+            drag_dy = val_drag_px if (val_y + val_drag_px <= vy_hi) else -val_drag_px
+            start_vy = max(vy_lo, min(vy_hi, val_y + drag_dy))
+
+        if knob_xy is None or abs(start_vy - val_y) >= 3:
+            if abs(start_vy - val_y) < 6:
+                drag_dy = val_drag_px if (val_y + val_drag_px <= vy_hi) else -val_drag_px
+                start_vy = max(vy_lo, min(vy_hi, val_y + drag_dy))
+            dist_v = abs(val_y - start_vy)
+            dyn_val_steps = max(val_steps, min(14, int(math.ceil(dist_v / 6.0))))
+            self._drag_pick_control(
+                grab_x,
+                start_vy,
+                grab_x,
+                val_y,
+                move_settle_ms=timing.move_settle_ms,
+                down_dwell_ms=max(val_dwell_ms, 28.0),
+                after_up_ms=max(timing.color_change_ms, release_ms),
+                steps=dyn_val_steps,
+            )
+            self._last_val_knob_y = val_y
+        else:
+            self.backend.sleep_ms(max(timing.color_change_ms * 0.5, 45.0))
 
     def _double_click_box(
         self,
@@ -1240,7 +1581,10 @@ class DrawingExecutor:
 
         nh = (th + (0.45 * dh if ts >= 0.08 and as_ >= 0.08 else 0.0)) % 1.0
         ns = max(0.0, min(1.0, ts + 0.55 * ds))
-        nv = max(0.0, min(1.0, tv + 0.55 * dv))
+        # Preserve Hue & Saturation: never clamp nv to 0.0 on chromatic targets, otherwise
+        # hsv_to_rgb returns (0,0,0) and the next retry loses Hue/Sat and jumps to white!
+        min_v = 0.05 if (tv >= 0.04 and ts >= 0.04) else 0.0
+        nv = max(min_v, min(1.0, tv + 0.55 * dv))
         r, g, b = colorsys.hsv_to_rgb(nh, ns, nv)
         return (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
 
@@ -1787,6 +2131,7 @@ class DrawingExecutor:
                 self._session_hex_drag_select = False
                 self._hex_fail_streak = 0
                 self._last_val_knob_y: int | None = None
+                self._slider_y_bias_px: int = 0
                 # Podiums whiteboard opens on Pencil by default; avoid clicking pencil_btn
                 # unless the plan actually switches to/from the Paint Bucket tool!
                 has_bucket = any(

@@ -401,3 +401,229 @@ def test_zero_canvas_crossing_and_zero_left_margin_smear_on_slider_and_hex() -> 
                 in_canvas = (cx0 <= mx <= cx1) and (cy0 <= my <= cy1)
                 assert not in_canvas, f"Move {(mx, my)} landed inside whiteboard right before Hex click!"
     assert hex_clicks_checked >= 8  # 4 color switches x 2 double-click downs
+
+
+def test_slider_fill_ratio_ignores_center_white_digit_at_brush_3() -> None:
+    """White-outlined '3' digit at slider center must NOT read as Brush 8-9 or trigger false retries."""
+    profile = default_podiums_profile()
+    profile.color_mode = "hex"
+    profile.verify_live_feedback = True
+    scr_w, scr_h = 2560, 1440
+    backend = RecordingMockBackend(width=scr_w, height=scr_h, realtime=False)
+
+    def digit_sampler(bbox: tuple[int, int, int, int]) -> np.ndarray:
+        x0, y0, x1, y1 = bbox
+        w, h = max(1, x1 - x0), max(1, y1 - y0)
+        crop = np.full((h, w, 3), (15, 15, 15), dtype=np.uint8)
+        # Paint a bright white-outlined "3" strictly in the center columns near bottom (~9% up)
+        mid = w // 2
+        digit_half = max(2, min(6, w // 4))
+        crop[max(0, h - 30) : max(0, h - 8), max(0, mid - digit_half) : min(w, mid + digit_half + 1), :] = 245
+        return crop
+
+    executor = DrawingExecutor(backend=backend, screen_sampler=digit_sampler)
+    ratio = executor._read_slider_fill_ratio(profile, 0, 0, scr_w, scr_h)
+    assert ratio is not None
+    assert ratio <= 0.01, f"Center '3' digit fooled slider fill reader into reading {ratio:.3f}!"
+
+
+def test_slider_starts_in_black_track_and_varies_retry_coords_when_stuck() -> None:
+    """Brush slider must start strictly above bar_top (black track) and vary (x, y) if stuck."""
+    profile = default_podiums_profile()
+    profile.color_mode = "hex"
+    profile.verify_live_feedback = True
+    timing = TIMING_PRESETS["balanced"]
+    scr_w, scr_h = 2560, 1440
+    backend = RecordingMockBackend(width=scr_w, height=scr_h, realtime=False)
+
+    cx0, cy0, _, cy1 = profile.canvas_rect.to_pixel_rect(scr_w, scr_h, 0, 0)
+    top_x, top_y = profile.slider_top.to_pixels(scr_w, scr_h, 0, 0)
+    bot_x, bot_y = profile.slider_bottom.to_pixels(scr_w, scr_h, 0, 0)
+    sl_cx = int(round((top_x + bot_x) * 0.5))
+    # Simulate Brush 12 (ratio = 0.16) -> Brush 3 (target_t = 0.0); Attempt 0 stays stuck, Retry 1 succeeds!
+    bar_top_12 = int(round(bot_y + 0.16 * (top_y - bot_y)))
+
+    slider_reads = {"n": 0}
+
+    def stuck_once_sampler(bbox: tuple[int, int, int, int]) -> np.ndarray:
+        x0, y0, x1, y1 = bbox
+        w, h = max(1, x1 - x0), max(1, y1 - y0)
+        if h <= 20:
+            return np.full((h, w, 3), (30, 30, 35), dtype=np.uint8)
+        if x0 > 1200:
+            return np.full((h, w, 3), (245, 245, 245), dtype=np.uint8)
+        slider_reads["n"] += 1
+        strip = np.full((h, w, 3), (16, 16, 16), dtype=np.uint8)
+        # Reads 1 (pre-check) and 2 (after Attempt 0): stuck at 0.16; Read 3 (after Retry 1): Brush 3!
+        if slider_reads["n"] <= 2:
+            fill_rows = int(round(h * 0.16))
+            strip[h - fill_rows :, :, :] = 248
+        return strip
+
+    executor = DrawingExecutor(backend=backend, screen_sampler=stuck_once_sampler)
+    plan = _make_plan([
+        Stroke(points=[(0.40, 0.50), (0.55, 0.50)], color_rgb=(30, 30, 35), brush_diameter_frac=0.0056)
+    ])
+    res = executor.execute(plan, profile, timing, countdown_s=0.0)
+    assert res.state == "finished"
+    assert slider_reads["n"] == 3
+
+    # Extract all left_down coordinates that landed on the brush slider
+    pos = (0, 0)
+    slider_downs: list[tuple[int, int]] = []
+    for _, et, args in backend.events:
+        if et == "move_to":
+            pos = args
+        elif et == "left_down" and abs(pos[0] - sl_cx) <= 12 and top_y - 10 <= pos[1] <= bot_y + 10:
+            slider_downs.append(pos)
+
+    assert len(slider_downs) == 2, f"Expected 2 slider attempts (initial + 1 stuck retry), got {slider_downs}"
+    # Attempt 0 MUST start strictly above bar_top_12 inside the exposed black track (never on white FillBar!)
+    assert slider_downs[0][1] <= bar_top_12 - 14, (
+        f"Attempt 0 clicked too close to / inside white FillBar: down_y={slider_downs[0][1]}, bar_top={bar_top_12}"
+    )
+    # Retry 1 MUST NOT repeat the exact same (x, y) when slider didn't budge!
+    assert slider_downs[1] != slider_downs[0], f"Retry repeated exact same stuck pixel {slider_downs[0]}!"
+    assert slider_downs[1][1] <= bar_top_12 - 14
+
+    # Still ZERO moves in the narrow 7px left white canvas margin!
+    left_gap_hits = [
+        args for _, et, args in backend.events
+        if et == "move_to" and (cx0 <= args[0] <= sl_cx - 16) and (cy0 <= args[1] <= cy1)
+    ]
+    assert left_gap_hits == []
+
+
+def test_hsv_pick_sets_square_before_value_bar_and_preserves_dark_hue() -> None:
+    """HSV square MUST run BEFORE Value bar (Podiums resets V=1 on HSV click) and never lose dark Hue."""
+    import colorsys
+
+    profile = default_podiums_profile()
+    profile.color_mode = "hsv"
+    profile.verify_live_feedback = False
+    timing = TIMING_PRESETS["balanced"]
+    scr_w, scr_h = 2560, 1440
+    backend = RecordingMockBackend(width=scr_w, height=scr_h, realtime=False)
+    executor = DrawingExecutor(backend=backend)
+
+    # Exact dark navy from Doraemon (#102F59) that previously snapped to #f9ffff white
+    dark_navy = (16, 47, 89)
+    res = executor.execute(
+        _make_plan([Stroke(points=[(0.40, 0.50), (0.55, 0.50)], color_rgb=dark_navy, brush_diameter_frac=0.04)]),
+        profile,
+        timing,
+        countdown_s=0.0,
+    )
+    assert res.state == "finished"
+
+    hx0, hy0, hx1, hy1 = profile.hsv_square.to_pixel_rect(scr_w, scr_h, 0, 0)
+    vx0, vy0, vx1, vy1 = profile.value_bar.to_pixel_rect(scr_w, scr_h, 0, 0)
+    pos = (0, 0)
+    first_hsv_idx: int | None = None
+    first_val_idx: int | None = None
+    for idx, (_, et, args) in enumerate(backend.events):
+        if et == "move_to":
+            pos = args
+        elif et == "left_down":
+            if hx0 <= pos[0] <= hx1 and hy0 <= pos[1] <= hy1 and first_hsv_idx is None:
+                first_hsv_idx = idx
+            if vx0 - 4 <= pos[0] <= vx1 + 4 and vy0 - 4 <= pos[1] <= vy1 + 4 and first_val_idx is None:
+                first_val_idx = idx
+
+    assert first_hsv_idx is not None and first_val_idx is not None
+    assert first_hsv_idx < first_val_idx, "HSV square must be dragged BEFORE Value bar so V is not reset to 1.0!"
+
+    # Verify _compensated_hsv_target_rgb NEVER collapses dark chromatic target into (0, 0, 0)
+    comp = DrawingExecutor._compensated_hsv_target_rgb(dark_navy, (43, 143, 253))
+    assert max(comp) >= 10, f"Compensated RGB collapsed to black {comp}, destroying Hue & Sat!"
+    _, comp_s, _ = colorsys.rgb_to_hsv(comp[0] / 255.0, comp[1] / 255.0, comp[2] / 255.0)
+    assert comp_s >= 0.40, f"Compensated saturation lost ({comp_s:.2f}) -> would drag HSV to white!"
+
+
+def test_exact_brush_digit_verification_corrects_12_to_11() -> None:
+    """When screen prints '12' for target Brush 11 (even if bar height is close), nudge until exact 11!"""
+    from roart.automation.executor import _PODIUMS_DIGIT_RAW
+
+    profile = default_podiums_profile()
+    profile.color_mode = "hex"
+    profile.verify_live_feedback = True
+    timing = TIMING_PRESETS["balanced"]
+    scr_w, scr_h = 2560, 1440
+    backend = RecordingMockBackend(width=scr_w, height=scr_h, realtime=False)
+
+    top_x, top_y = profile.slider_top.to_pixels(scr_w, scr_h, 0, 0)
+    bot_x, bot_y = profile.slider_bottom.to_pixels(scr_w, scr_h, 0, 0)
+    sl_cx = int(round((top_x + bot_x) * 0.5))
+    track_h = bot_y - top_y
+
+    def render_slider_with_digits(h: int, w: int, fill_frac: float, text: str) -> np.ndarray:
+        crop = np.full((h, w, 3), (16, 16, 16), dtype=np.uint8)
+        fill_rows = int(round(min(h, track_h) * fill_frac))
+        if fill_rows > 0:
+            crop[max(0, min(h, track_h) - fill_rows) :, :, :] = 250
+        # Render exact Podiums 8x12 templates scaled cleanly inside bottom digit band
+        gh = max(12, int(round(track_h * 0.056)))
+        gw_wide = max(8, int(round(gh * 0.78)))
+        gw_one = max(5, int(round(gh * 0.40)))
+        gap = max(2, int(round(gh * 0.16)))
+        widths = [gw_one if ch == "1" else gw_wide for ch in text]
+        total_w = sum(widths) + gap * (len(text) - 1)
+        cur_x = max(2, (w - total_w) // 2)
+        y_top = max(2, min(h, track_h) - int(round(track_h * 0.088)))
+        for ch, gw in zip(text, widths):
+            arr = np.fromiter((int(c) for c in _PODIUMS_DIGIT_RAW[ch]), dtype=np.float32).reshape(12, 8)
+            img = Image.fromarray(np.clip(255.0 - arr * (240.0 / 9.0), 10.0, 255.0).astype(np.uint8))
+            patch = np.asarray(img.resize((gw, gh), Image.Resampling.BILINEAR), dtype=np.uint8)
+            y1 = min(h - 2, y_top + gh)
+            x1 = min(w - 2, cur_x + gw)
+            crop[y_top:y1, cur_x:x1, :] = patch[: y1 - y_top, : x1 - cur_x, None]
+            cur_x += gw + gap
+        return crop
+
+    # Target Brush 11: target_t = (11 - 3) / 57 = 0.14035 -> diameter_frac = 0.0056 + 0.14035*(0.079-0.0056)
+    target_frac = profile.brush_min_diameter_frac + (8.0 / 57.0) * (
+        profile.brush_max_diameter_frac - profile.brush_min_diameter_frac
+    )
+    reads = {"n": 0}
+
+    def digit_feedback_sampler(bbox: tuple[int, int, int, int]) -> np.ndarray:
+        x0, y0, x1, y1 = bbox
+        w, h = max(1, x1 - x0), max(1, y1 - y0)
+        if h <= 20:
+            return np.full((h, w, 3), (40, 40, 50), dtype=np.uint8)
+        if x0 > 1200:
+            return np.full((h, w, 3), (248, 248, 248), dtype=np.uint8)
+        reads["n"] += 1
+        if reads["n"] == 1:
+            # Pre-check: starts at Brush 31
+            return render_slider_with_digits(h, w, 0.49, "31")
+        if reads["n"] == 2:
+            # After Attempt 0: bar height is ~0.145 (close to 11!) BUT screen literally says "12"!
+            return render_slider_with_digits(h, w, 0.145, "12")
+        # After micro-nudge downward: screen now literally says "11"!
+        return render_slider_with_digits(h, w, 0.140, "11")
+
+    executor = DrawingExecutor(backend=backend, screen_sampler=digit_feedback_sampler)
+    plan = _make_plan([
+        Stroke(points=[(0.40, 0.50), (0.55, 0.50)], color_rgb=(40, 40, 50), brush_diameter_frac=target_frac)
+    ])
+    res = executor.execute(plan, profile, timing, countdown_s=0.0)
+    assert res.state == "finished"
+    assert reads["n"] == 3, f"Expected pre-check(31) + post-drag(12->rejected!) + post-nudge(11->exact!), got {reads['n']}"
+
+    # Verify the second drag aimed LOWER (larger Y -> smaller brush) than the first drag!
+    pos = (0, 0)
+    in_slider = False
+    drag_end_ys: list[int] = []
+    for _, et, args in backend.events:
+        if et == "move_to":
+            pos = args
+        elif et == "left_down" and abs(pos[0] - sl_cx) <= 12 and top_y - 10 <= pos[1] <= bot_y + 10:
+            in_slider = True
+        elif et == "left_up" and in_slider:
+            drag_end_ys.append(pos[1])
+            in_slider = False
+
+    assert len(drag_end_ys) == 2
+    assert drag_end_ys[1] > drag_end_ys[0], f"Expected downward nudge from 12->11, got {drag_end_ys}"
+    assert executor._slider_y_bias_px > 0, "Expected positive learned Y bias after correcting 12 -> 11"
