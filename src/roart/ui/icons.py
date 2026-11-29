@@ -167,6 +167,10 @@ _SVG_PATHS: dict[str, str] = {
         '<rect x="11" y="4" width="4" height="16" rx="1"/>'
         '<path d="M17 5l4 14"/>'
     ),
+    "video": (
+        '<rect x="2" y="6" width="14" height="12" rx="2"/>'
+        '<polygon points="16 10 22 7 22 17 16 14"/>'
+    ),
 }
 
 _PIXMAP_CACHE: dict[tuple[str, str, int, float], QPixmap] = {}

@@ -201,6 +201,7 @@ class MiniHUD(QWidget):
 
         self._drag_offset: QPoint | None = None
         self._paused: bool = False
+        self._recording: bool = False
 
         root = QHBoxLayout(self)
         root.setContentsMargins(12, 8, 10, 8)
@@ -227,19 +228,29 @@ class MiniHUD(QWidget):
         left_col.addWidget(self._count_lbl)
         root.addLayout(left_col)
 
-        # Center: pct + remaining time + crisp 3px progress bar
+        # Center: pct + REC badge + remaining time + crisp 3px progress bar
         mid_col = QVBoxLayout()
         mid_col.setContentsMargins(0, 2, 0, 2)
         mid_col.setSpacing(5)
 
         meta_row = QHBoxLayout()
         meta_row.setContentsMargins(0, 0, 0, 0)
-        meta_row.setSpacing(4)
+        meta_row.setSpacing(5)
 
         self._pct_lbl = QLabel("0%", self)
         self._pct_lbl.setFont(make_mono_font(10, QFont.Weight.DemiBold))
         self._pct_lbl.setStyleSheet(f"color: {COLORS['text_primary']};")
         meta_row.addWidget(self._pct_lbl)
+
+        self._rec_lbl = QLabel("REC", self)
+        self._rec_lbl.setFont(make_mono_font(9, QFont.Weight.DemiBold))
+        self._rec_lbl.setStyleSheet(
+            "color: #F87171; background-color: #2B1518; border: 1px solid #7F2D36; "
+            "border-radius: 3px; padding: 0px 5px;"
+        )
+        self._rec_lbl.setVisible(False)
+        meta_row.addWidget(self._rec_lbl)
+
         meta_row.addStretch(1)
 
         self._eta_lbl = QLabel("--:-- 남음", self)
@@ -279,6 +290,10 @@ class MiniHUD(QWidget):
         x = geo.x() + (geo.width() - self.width()) // 2
         y = geo.y() + 14
         self.move(x, y)
+
+    def set_recording(self, active: bool) -> None:
+        self._recording = bool(active)
+        self._rec_lbl.setVisible(self._recording)
 
     def set_paused(self, paused: bool) -> None:
         self._paused = bool(paused)

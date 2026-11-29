@@ -53,28 +53,41 @@ def _report_progress(
             pass
 
 
+def _cv_line8_thickness(diam_px: int) -> int:
+    """Map target pixel diameter to exact conservative OpenCV LINE_8 thickness.
+
+    OpenCV cv2.polylines/line with LINE_8 draws odd widths (thick=1->1px, 2->3px, 4->5px, 6->7px).
+    Using max(1, (diam_px - 1) & ~1) ensures drawn width is <= diam_px (within 1px), eliminating
+    the 2.0-2.3x LINE_AA width overestimation that previously caused white gaps on real Roblox.
+    """
+    d = max(1, int(diam_px))
+    if d <= 2:
+        return 1
+    return max(2, (d - 1) & ~1)
+
+
 def _draw_stroke_on_canvas(
     canvas: np.ndarray,
     points_px: np.ndarray,
     diam_px: int,
     color_rgb: tuple[int, int, int],
 ) -> None:
-    """Draw a single round-cap anti-aliased stroke onto an RGB uint8 canvas in-place."""
+    """Draw a single hard-edged stroke matching real Roblox Podiums brush width in-place."""
     if len(points_px) == 0:
         return
     color = (int(color_rgb[0]), int(color_rgb[1]), int(color_rgb[2]))
-    thick = max(1, int(diam_px))
+    thick = _cv_line8_thickness(diam_px)
     shift = 4
     scale = 1 << shift
 
     if len(points_px) == 1:
         x_s = int(round(float(points_px[0, 0]) * scale))
         y_s = int(round(float(points_px[0, 1]) * scale))
-        cv2.line(canvas, (x_s, y_s), (x_s, y_s), color, thickness=thick, lineType=cv2.LINE_AA, shift=shift)
+        cv2.line(canvas, (x_s, y_s), (x_s, y_s), color, thickness=thick, lineType=cv2.LINE_8, shift=shift)
         return
 
     pts_s = np.round(points_px * scale).astype(np.int32).reshape(-1, 1, 2)
-    cv2.polylines(canvas, [pts_s], isClosed=False, color=color, thickness=thick, lineType=cv2.LINE_AA, shift=shift)
+    cv2.polylines(canvas, [pts_s], isClosed=False, color=color, thickness=thick, lineType=cv2.LINE_8, shift=shift)
 
 
 def simulate_strokes(
@@ -83,13 +96,17 @@ def simulate_strokes(
     bg_rgb: tuple[int, int, int] = (255, 255, 255),
     max_strokes: int | None = None,
 ) -> np.ndarray:
-    """Faithfully simulate drawing strokes onto a square canvas_res x canvas_res uint8 RGB image."""
+    """Faithfully simulate drawing strokes at 2x resolution matching real Roblox Podiums hard brushes."""
     res = max(16, int(canvas_res))
-    canvas = np.empty((res, res, 3), dtype=np.uint8)
+    # 2x supersampling (e.g. 768px for 384px preview) matches real ~706px Podiums whiteboard width
+    # so fine brush=3 strokes (4px on 706px) are simulated accurately without 2.3x LINE_AA inflation!
+    ss = 2 if res <= 512 else 1
+    sim_res = res * ss
+    canvas = np.empty((sim_res, sim_res, 3), dtype=np.uint8)
     canvas[:, :] = bg_rgb
 
     subset = strokes if max_strokes is None else strokes[: max(0, int(max_strokes))]
-    scale_coord = float(res - 1)
+    scale_coord = float(sim_res - 1)
 
     for stroke in subset:
         if stroke.is_bucket_fill:
@@ -97,10 +114,12 @@ def simulate_strokes(
             continue
         if not stroke.points:
             continue
-        diam_px = max(1, int(round(float(stroke.brush_diameter_frac) * res)))
+        diam_px = max(1, int(round(float(stroke.brush_diameter_frac) * sim_res)))
         pts_px = np.asarray(stroke.points, dtype=np.float32) * scale_coord
         _draw_stroke_on_canvas(canvas, pts_px, diam_px, stroke.color_rgb)
 
+    if ss > 1:
+        return cv2.resize(canvas, (res, res), interpolation=cv2.INTER_AREA)
     return canvas
 
 
@@ -201,6 +220,7 @@ class _VirtualCanvas:
         safe_mask: np.ndarray,
     ) -> None:
         self.res = res
+        self.bg_rgb = bg_rgb
         self.canvas_rgb = np.empty((res, res, 3), dtype=np.uint8)
         self.canvas_rgb[:, :] = bg_rgb
         self.canvas_lab = rgb_to_lab_f32(self.canvas_rgb)
@@ -461,6 +481,149 @@ def _nearest_palette_idx(color_lab: np.ndarray, palette_lab: np.ndarray) -> int:
     return int(np.argmin(d2))
 
 
+def _quantize_lab_to_palette(lab_img: np.ndarray, palette_lab: np.ndarray) -> np.ndarray:
+    """Fast chunked vectorized mapping of an (H, W, 3) float32 LAB image to nearest palette index."""
+    h, w = lab_img.shape[:2]
+    out = np.empty((h, w), dtype=np.int32)
+    pal = palette_lab.astype(np.float32, copy=False)  # (K, 3)
+    pal_sq = np.sum(pal * pal, axis=1, dtype=np.float32)  # (K,)
+    chunk_rows = 32
+    for y0 in range(0, h, chunk_rows):
+        y1 = min(h, y0 + chunk_rows)
+        flat = lab_img[y0:y1].reshape(-1, 3)
+        # Minimize ||x - p||^2 = ||x||^2 + ||p||^2 - 2 x.p (drop ||x||^2 as constant per pixel)
+        scores = pal_sq[None, :] - 2.0 * (flat @ pal.T)
+        out[y0:y1] = np.argmin(scores, axis=1).reshape(y1 - y0, w)
+    return out
+
+
+def _compute_fg_distance_map(
+    target_lab: np.ndarray,
+    bg_rgb: tuple[int, int, int],
+    safe_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute foreground silhouette mask (non-background pixels) and Euclidean pixel distance inward."""
+    bg_arr = np.array([[bg_rgb]], dtype=np.uint8)
+    bg_lab = rgb_to_lab_f32(bg_arr)[0, 0]
+    diff = target_lab - bg_lab[None, None, :]
+    bg_dist = np.sqrt(np.sum(diff * diff, axis=2, dtype=np.float32))
+    fg_mask = (~safe_mask) & (bg_dist >= 8.0)
+
+    fg_u8 = fg_mask.astype(np.uint8)
+    # Treat 1px outer frame as boundary so coarse underpaint brushes never spill past inset borders
+    fg_u8[0, :] = 0
+    fg_u8[-1, :] = 0
+    fg_u8[:, 0] = 0
+    fg_u8[:, -1] = 0
+    fg_dist = cv2.distanceTransform(fg_u8, cv2.DIST_L2, 5)
+    return fg_mask, fg_dist
+
+
+def _synthesize_underpaint_tier(
+    target_lab: np.ndarray,
+    palette_rgb: list[tuple[int, int, int]],
+    palette_lab: np.ndarray,
+    fg_mask: np.ndarray,
+    fg_dist: np.ndarray,
+    safe_mask: np.ndarray,
+    vcanvas: _VirtualCanvas,
+    diam_frac: float,
+    t_idx: int,
+    tier_cap: int,
+    tier_thresh: float,
+    pass_name: str,
+) -> list[Stroke]:
+    """Silhouette-safe artist block-in underpainting for textured regions (curly hair, cloth folds).
+
+    Lays down a 100% solid blurred-local-color base coat strictly inside the foreground silhouette
+    (fg_dist >= rad * margin_mult) so fine detail brushes never leave white canvas holes poking
+    through textured hair or shaded fabrics. Every stroke is verified against unblurred target_lab.
+    """
+    if tier_cap <= 0:
+        return []
+    res = target_lab.shape[0]
+    diam_px = max(2, int(round(diam_frac * res)))
+    if diam_px < 4:
+        return []
+
+    inv_scale = 1.0 / float(max(1, res - 1))
+    rad = max(1.0, diam_px * 0.5)
+    margin_mult = 0.96 if t_idx == 0 else 0.86
+    max_std = 32.0 if t_idx == 0 else 24.0
+    max_l_range = 60.0 if t_idx == 0 else 50.0
+
+    # Local dominant color smoothed over brush radius collapses fragmented curl/fabric noise into solid masses
+    blur_lab = cv2.GaussianBlur(target_lab, (0, 0), sigmaX=max(1.0, rad * 0.44))
+    blur_labels = _quantize_lab_to_palette(blur_lab, palette_lab)
+
+    relaxed_homog = _compute_local_homogeneity_mask(target_lab, rad_px=rad, max_std=max_std)
+    ks_l = max(3, int(round(rad * 1.4)) | 1)
+    k_l = np.ones((ks_l, ks_l), dtype=np.uint8)
+    l_chan = target_lab[:, :, 0]
+    local_min_l = cv2.erode(l_chan, k_l)
+    local_max_l = cv2.dilate(l_chan, k_l)
+    # Protect bright-vs-dark eye/sclera/collar contrasts while allowing solid base coats across dark fabric folds/seams
+    no_bright_cliff = ~((local_max_l > 80.0) & (local_min_l < 35.0) & ((local_max_l - local_min_l) >= max_l_range))
+
+    elig_map = (
+        fg_mask
+        & (fg_dist >= rad * margin_mult)
+        & relaxed_homog
+        & no_bright_cliff
+        & (vcanvas.w_err >= tier_thresh)
+    )
+    if not np.any(elig_map):
+        return []
+
+    row_step = max(1, int(round(diam_px * 0.50)))
+    min_run = max(2, int(round(diam_px * 0.30)))
+    chains = _build_serpentine_candidates(
+        label_map=blur_labels,
+        elig_map=elig_map,
+        w_err=vcanvas.w_err,
+        safe_mask=safe_mask,
+        row_step=row_step,
+        diam_px=diam_px,
+        min_run_len=min_run,
+        bridge_gap=3,
+        max_chain_rows=16,
+    )
+    if not chains:
+        return []
+
+    out: list[Stroke] = []
+    for _, lbl, pts_list in chains:
+        if len(out) >= tier_cap:
+            break
+        pts_px = np.asarray(pts_list, dtype=np.float32)
+        ix = np.clip(np.round(pts_px[:, 0]).astype(np.int32), 0, res - 1)
+        iy = np.clip(np.round(pts_px[:, 1]).astype(np.int32), 0, res - 1)
+        if float(np.max(vcanvas.w_err[iy, ix])) < tier_thresh * 0.72:
+            continue
+
+        c_rgb = palette_rgb[lbl]
+        if vcanvas.try_commit_stroke(
+            pts_px,
+            diam_px=diam_px,
+            color_rgb=c_rgb,
+            verify=True,
+            min_rel_gain=0.010,
+            min_abs_gain=1.0,
+        ):
+            norm_pts = [(float(px) * inv_scale, float(py) * inv_scale) for px, py in pts_list]
+            out.append(
+                Stroke(
+                    points=norm_pts,
+                    color_rgb=c_rgb,
+                    brush_diameter_frac=diam_frac,
+                    brush_tier_idx=t_idx,
+                    is_bucket_fill=False,
+                    pass_name=pass_name,
+                )
+            )
+    return out
+
+
 def _synthesize_painterly(
     styled_rgb: np.ndarray,
     clean_line_rgb: np.ndarray,
@@ -493,6 +656,7 @@ def _synthesize_painterly(
     n_tiers = len(tiers)
     used_in_tiers = 0
     base_thresh = float(render_cfg.detail_error_threshold)
+    fg_mask, fg_dist = _compute_fg_distance_map(target_lab, vcanvas.bg_rgb, safe_mask)
 
     for t_idx, diam_frac in enumerate(tiers):
         _report_progress(
@@ -690,6 +854,26 @@ def _synthesize_painterly(
                     )
                     tier_emitted += 1
                     used_in_tiers += 1
+
+        # Silhouette-safe solid underpainting pass for textured areas (curly hair, shaded clothes)
+        if is_coarse and tier_emitted < tier_cap:
+            up_strokes = _synthesize_underpaint_tier(
+                target_lab=target_lab,
+                palette_rgb=palette_rgb,
+                palette_lab=palette_lab,
+                fg_mask=fg_mask,
+                fg_dist=fg_dist,
+                safe_mask=safe_mask,
+                vcanvas=vcanvas,
+                diam_frac=diam_frac,
+                t_idx=t_idx,
+                tier_cap=max(12, tier_cap - tier_emitted),
+                tier_thresh=tier_thresh,
+                pass_name=pass_name,
+            )
+            strokes.extend(up_strokes)
+            tier_emitted += len(up_strokes)
+            used_in_tiers += len(up_strokes)
 
     # Pass 2: Dual-sweep High-Error Micro-Detail Residual Polish using all remaining stroke budget
     polish_budget = max(0, paint_budget - len(strokes))
@@ -1253,6 +1437,7 @@ def _synthesize_vector_anime(
     not_safe = ~safe_mask
     bg_mask = (label_map == bg_label) if bg_label >= 0 else np.zeros((res, res), dtype=bool)
     fg_mask = not_safe & (~bg_mask)
+    fg_sil_mask, fg_sil_dist = _compute_fg_distance_map(target_lab, vcanvas.bg_rgb, safe_mask)
 
     # Distance transform per active color for zero-bleed coarse interior blocking
     counts = np.bincount(label_map.ravel(), minlength=len(palette_rgb))
@@ -1286,18 +1471,18 @@ def _synthesize_vector_anime(
 
         diam_px = max(2, int(round(diam_frac * res)))
         rad = max(1.0, diam_px * 0.5)
-        row_step = max(1, int(round(diam_px * (0.58 if not is_finest else 0.52))))
-        min_run = max(2, int(round(diam_px * 0.36))) if not is_finest else 1
+        row_step = max(1, int(round(diam_px * (0.52 if not is_finest else 0.50))))
+        min_run = max(2, int(round(diam_px * 0.34))) if not is_finest else 2
 
         if not is_finest:
             homog_mask = _compute_local_homogeneity_mask(
                 target_lab,
                 rad_px=rad,
-                max_std=10.5 if t_idx == 0 else 8.8,
+                max_std=11.5 if t_idx == 0 else 9.5,
             )
             elig_map = fg_mask & ((dist_map >= rad * 0.92) | homog_mask) & (vcanvas.w_err >= err_thresh)
         else:
-            elig_map = fg_mask & (vcanvas.w_err >= err_thresh * 0.80)
+            elig_map = fg_mask & (vcanvas.w_err >= err_thresh * 0.78)
 
         chains = _build_serpentine_candidates(
             label_map=label_map,
@@ -1310,8 +1495,6 @@ def _synthesize_vector_anime(
             bridge_gap=3 if not is_finest else 2,
             max_chain_rows=14 if not is_finest else 10,
         )
-        if not chains:
-            continue
 
         pass_name = f"1{t_idx}_region_tier_{t_idx}"
         emitted = 0
@@ -1346,6 +1529,25 @@ def _synthesize_vector_anime(
                 )
                 emitted += 1
                 used_fill += 1
+
+        if not is_finest and emitted < tier_cap:
+            up_strokes = _synthesize_underpaint_tier(
+                target_lab=target_lab,
+                palette_rgb=palette_rgb,
+                palette_lab=palette_lab,
+                fg_mask=fg_sil_mask,
+                fg_dist=fg_sil_dist,
+                safe_mask=safe_mask,
+                vcanvas=vcanvas,
+                diam_frac=diam_frac,
+                t_idx=t_idx,
+                tier_cap=max(16, tier_cap - emitted),
+                tier_thresh=err_thresh,
+                pass_name=pass_name,
+            )
+            strokes.extend(up_strokes)
+            emitted += len(up_strokes)
+            used_fill += len(up_strokes)
 
     # Vertical fine residual cleanup for narrow vertical hair strands / eye slivers
     rem_fill = fill_budget - len(strokes)
@@ -1511,13 +1713,14 @@ def _synthesize_precision_rle(
         else min(85, max(24, int(budget_total * 0.045)))
     )
     rle_budget = max(40, budget_total - lineart_reserve - highlight_reserve)
-    vert_reserve = max(40, int(rle_budget * 0.18))
+    vert_reserve = max(60, int(rle_budget * 0.22))
     horiz_budget = max(20, rle_budget - vert_reserve)
 
     raw_weights = np.array([(1.0 / max(0.004, d)) ** 0.80 for d in tiers], dtype=np.float64)
     raw_weights /= float(np.sum(raw_weights))
 
     not_safe = ~safe_mask
+    fg_mask, fg_dist = _compute_fg_distance_map(target_lab, vcanvas.bg_rgb, safe_mask)
     base_thresh = float(render_cfg.detail_error_threshold)
     used_horiz = 0
 
@@ -1531,26 +1734,31 @@ def _synthesize_precision_rle(
         rem_w = float(np.sum(raw_weights[t_idx:]))
         share = raw_weights[t_idx] / max(1e-6, rem_w)
         is_coarse = t_idx < n_tiers - 1
-        tier_cap = (horiz_budget - used_horiz) if not is_coarse else max(16, int(round((horiz_budget - used_horiz) * share)))
+        # Give coarse/mid tiers generous headroom so solid underpaint + flat fills never starve
+        tier_cap = (
+            (horiz_budget - used_horiz)
+            if not is_coarse
+            else max(32, int(round((horiz_budget - used_horiz) * share * 1.25)))
+        )
         if tier_cap <= 0:
             break
 
         diam_px = max(2, int(round(diam_frac * res)))
         rad = max(1.0, diam_px * 0.5)
-        row_step = max(1, int(round(diam_px * (0.58 if is_coarse else 0.52))))
-        tier_thresh = base_thresh * (1.00 if t_idx == 0 else (0.88 if is_coarse else 0.62))
+        row_step = max(1, int(round(diam_px * (0.52 if is_coarse else 0.50))))
+        tier_thresh = base_thresh * (0.95 if t_idx == 0 else (0.84 if is_coarse else 0.60))
 
         if is_coarse:
             homog_mask = _compute_local_homogeneity_mask(
                 target_lab,
                 rad_px=rad,
-                max_std=10.5 if t_idx == 0 else 8.6,
+                max_std=11.5 if t_idx == 0 else 9.5,
             )
             elig_map = not_safe & homog_mask & (vcanvas.w_err >= tier_thresh)
-            min_len = max(3, int(round(diam_px * 0.38)))
+            min_len = max(3, int(round(diam_px * 0.34)))
         else:
             elig_map = not_safe & (vcanvas.w_err >= tier_thresh)
-            min_len = 1
+            min_len = 2
 
         chains = _build_serpentine_candidates(
             label_map=label_map,
@@ -1561,10 +1769,8 @@ def _synthesize_precision_rle(
             diam_px=diam_px,
             min_run_len=min_len,
             bridge_gap=3 if is_coarse else 2,
-            max_chain_rows=14 if is_coarse else 10,
+            max_chain_rows=15 if is_coarse else 12,
         )
-        if not chains:
-            continue
 
         pass_name = f"1{t_idx}_rle_tier_{t_idx}"
         emitted = 0
@@ -1601,16 +1807,45 @@ def _synthesize_precision_rle(
                 emitted += 1
                 used_horiz += 1
 
-    # Residual fine vertical RLE polish using remaining budget (closes narrow vertical hair/eye gaps)
+        # Silhouette-safe solid underpainting seals textured interiors (curly hair, shaded folds)
+        # using the exact same brush tier and color batch (0 extra brush switches!)
+        if is_coarse and emitted < tier_cap:
+            up_strokes = _synthesize_underpaint_tier(
+                target_lab=target_lab,
+                palette_rgb=palette_rgb,
+                palette_lab=palette_lab,
+                fg_mask=fg_mask,
+                fg_dist=fg_dist,
+                safe_mask=safe_mask,
+                vcanvas=vcanvas,
+                diam_frac=diam_frac,
+                t_idx=t_idx,
+                tier_cap=max(24, tier_cap - emitted),
+                tier_thresh=tier_thresh,
+                pass_name=pass_name,
+            )
+            strokes.extend(up_strokes)
+            emitted += len(up_strokes)
+            used_horiz += len(up_strokes)
+
+    # Residual fine vertical RLE polish using remaining budget (closes narrow vertical seams & hair/eye gaps)
     rem_vert = rle_budget - len(strokes)
     if rem_vert > 0:
         _report_progress(progress_cb, 0.78, "Fine vertical detail polish...")
         fine_idx = n_tiers - 1
         fine_diam_frac = tiers[fine_idx]
         fine_diam_px = max(2, int(round(fine_diam_frac * res)))
-        col_step = max(1, int(round(fine_diam_px * 0.56)))
-        v_thresh = max(2.8, base_thresh * 0.58)
+        col_step = max(1, int(round(fine_diam_px * 0.50)))
+        v_thresh = max(2.6, base_thresh * 0.54)
         v_elig = not_safe & (vcanvas.w_err >= v_thresh)
+
+        # Boost priority of any still-unpainted background-colored gaps inside foreground subject
+        bg_arr_u8 = np.array(vcanvas.bg_rgb, dtype=np.int16)
+        still_bg = (
+            fg_mask
+            & (np.max(np.abs(vcanvas.canvas_rgb.astype(np.int16) - bg_arr_u8[None, None, :]), axis=2) <= 10)
+        )
+        v_score_map = np.where(still_bg, vcanvas.w_err * 2.4, vcanvas.w_err)
 
         v_cands: list[tuple[float, int, int, int, int]] = []
         x_off = max(0, col_step // 2)
@@ -1618,7 +1853,7 @@ def _synthesize_precision_rle(
             col_elig = v_elig[:, x]
             if not np.any(col_elig):
                 continue
-            runs = _extract_label_runs_1d(label_map[:, x], col_elig, vcanvas.w_err[:, x], bridge_gap=1)
+            runs = _extract_label_runs_1d(label_map[:, x], col_elig, v_score_map[:, x], bridge_gap=2)
             for lbl, y0, y1, sc in runs:
                 v_cands.append((sc, lbl, x, y0, y1))
 

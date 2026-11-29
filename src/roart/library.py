@@ -63,6 +63,7 @@ class LibraryStore:
         self.library_dir = Path(library_dir)
         self.artworks_dir = self.library_dir / "artworks"
         self.captures_dir = self.library_dir / "captures"
+        self.videos_dir = self.library_dir / "videos"
         self.index_path = self.library_dir / "library.json"
         self._items: list[LibraryItem] = []
         self._ensure_dirs()
@@ -71,6 +72,7 @@ class LibraryStore:
     def _ensure_dirs(self) -> None:
         self.artworks_dir.mkdir(parents=True, exist_ok=True)
         self.captures_dir.mkdir(parents=True, exist_ok=True)
+        self.videos_dir.mkdir(parents=True, exist_ok=True)
 
     def resolve_path(self, item: LibraryItem) -> Path:
         p = Path(item.file_path)
@@ -322,6 +324,39 @@ class LibraryStore:
             return None
         src = self.resolve_path(item)
         if not src.exists():
+            return None
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        return dest
+
+    def list_videos(self, query: str = "") -> list[Path]:
+        """List auto-recorded MP4/AVI files in videos_dir sorted newest-first."""
+        self._ensure_dirs()
+        q = query.strip().lower()
+        vids = [
+            p
+            for p in self.videos_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in (".mp4", ".avi", ".mkv")
+        ]
+        if q:
+            vids = [p for p in vids if q in p.stem.lower()]
+        vids.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return vids
+
+    def delete_video(self, video_path: str | Path) -> bool:
+        p = Path(video_path)
+        try:
+            if p.exists() and self.videos_dir.resolve() in p.resolve().parents:
+                p.unlink()
+                return True
+        except Exception:
+            return False
+        return False
+
+    def export_video(self, video_path: str | Path, dest_path: str | Path) -> Path | None:
+        src = Path(video_path)
+        if not src.is_file():
             return None
         dest = Path(dest_path)
         dest.parent.mkdir(parents=True, exist_ok=True)

@@ -99,7 +99,7 @@ class WhiteboardProfile:
     slider_bottom: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.2363, 0.5868))
     brush_min_value: int = 3
     brush_max_value: int = 60
-    brush_min_diameter_frac: float = 0.0065
+    brush_min_diameter_frac: float = 0.0056
     brush_max_diameter_frac: float = 0.1120
     hex_input: NormalizedPoint = field(default_factory=lambda: NormalizedPoint(0.6455, 0.7431))
     hsv_square: NormalizedRect = field(
@@ -182,7 +182,7 @@ class WhiteboardProfile:
             slider_bottom=NormalizedPoint.from_dict(data["slider_bottom"]),
             brush_min_value=int(data.get("brush_min_value", 3)),
             brush_max_value=int(data.get("brush_max_value", 60)),
-            brush_min_diameter_frac=float(data.get("brush_min_diameter_frac", 0.0065)),
+            brush_min_diameter_frac=float(data.get("brush_min_diameter_frac", 0.0056)),
             brush_max_diameter_frac=float(data.get("brush_max_diameter_frac", 0.1120)),
             hex_input=NormalizedPoint.from_dict(data["hex_input"]),
             hsv_square=NormalizedRect.from_dict(data["hsv_square"]),
@@ -317,12 +317,12 @@ class RenderConfig:
         cls,
         preset: Literal["fast", "balanced", "high", "ultra"],
         engine_mode: Literal["painterly", "vector_anime", "precision_rle", "fast_sketch"] = "precision_rle",
-        min_brush_frac: float = 0.0065,
+        min_brush_frac: float = 0.0056,
     ) -> RenderConfig:
-        b_min = max(0.0055, min_brush_frac)
-        b_fine = max(0.0072, b_min * 1.12)
-        b_mid = min(0.024, max(0.015, b_min * 2.5))
-        b_coarse = min(0.052, max(0.036, b_min * 6.4))
+        b_min = max(0.0050, min_brush_frac)
+        b_fine = max(0.0072, b_min * 1.25)
+        b_mid = min(0.024, max(0.0155, b_min * 2.9))
+        b_coarse = min(0.050, max(0.036, b_min * 7.4))
         if preset == "fast":
             return cls(
                 engine_mode=engine_mode,

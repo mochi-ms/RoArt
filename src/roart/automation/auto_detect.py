@@ -583,7 +583,7 @@ def detect_podiums_layout(screenshot_rgb: np.ndarray) -> WhiteboardProfile | Non
         slider_bottom=norm_pt(slider_bot_px),
         brush_min_value=3,
         brush_max_value=60,
-        brush_min_diameter_frac=0.0065,
+        brush_min_diameter_frac=0.0056,
         brush_max_diameter_frac=0.1120,
         hex_input=norm_pt(hex_px),
         hsv_square=norm_rect(hsv_px),

@@ -18,6 +18,8 @@ class AppSettings:
 
     auto_capture_enabled: bool = True
     auto_capture_dir: str = ""  # Optional extra export folder (library/captures is always saved)
+    auto_record_enabled: bool = True
+    auto_record_dir: str = ""  # Optional extra export folder (library/videos is always saved)
     custom_icon_enabled: bool = False
 
     def to_dict(self) -> dict[str, Any]:

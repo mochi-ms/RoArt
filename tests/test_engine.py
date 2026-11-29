@@ -161,3 +161,57 @@ def test_serpentine_artist_order_and_portrait_inset() -> None:
     hl_indices = [i for i, s in enumerate(plan.strokes) if "highlight" in s.pass_name]
     if fill_indices and hl_indices:
         assert min(hl_indices) > max(fill_indices)
+
+
+def test_exact_hard_edged_brush_width_and_solid_textured_hair_underpainting() -> None:
+    """Verify _draw_stroke_on_canvas never inflates brush width and textured subjects have <1.5% white holes."""
+    from roart.engine.renderer import _draw_stroke_on_canvas
+
+    # 1. Verify exact non-inflated drawn width (diam_px=3 draws <= 3px, not 7px LINE_AA!)
+    for d in (1, 3, 5, 7, 11):
+        img = np.full((64, 64, 3), 255, dtype=np.uint8)
+        pts = np.array([[10.0, 32.0], [54.0, 32.0]], dtype=np.float32)
+        _draw_stroke_on_canvas(img, pts, diam_px=d, color_rgb=(0, 0, 0))
+        drawn_w = int(np.sum(img[:, 32, 0] < 250))
+        assert drawn_w <= d and drawn_w >= max(1, d - 1), f"diam_px={d} drew {drawn_w}px"
+
+    # 2. Create synthetic curly-hair-on-white portrait (high local texture std ~ 22)
+    rng = np.random.default_rng(42)
+    src = np.full((320, 320, 3), 255, dtype=np.uint8)
+    yy, xx = np.mgrid[0:320, 0:320]
+    hair_mask = ((xx - 160) ** 2 + (yy - 135) ** 2) <= 82**2
+    # High-frequency curly brown noise (std ~ 24 in LAB)
+    base = np.zeros((320, 320, 3), dtype=np.float32)
+    base[:, :, 0] = 88.0 + 36.0 * np.sin(xx * 0.45) * np.cos(yy * 0.45) + rng.normal(0, 14, (320, 320))
+    base[:, :, 1] = 60.0 + 26.0 * np.sin(xx * 0.45) * np.cos(yy * 0.45) + rng.normal(0, 10, (320, 320))
+    base[:, :, 2] = 38.0 + 18.0 * np.sin(xx * 0.45) * np.cos(yy * 0.45) + rng.normal(0, 8, (320, 320))
+    src[hair_mask] = np.clip(base[hair_mask], 15, 165).astype(np.uint8)
+
+    profile = default_podiums_profile()
+    rcfg = RenderConfig.from_preset("balanced", engine_mode="precision_rle", min_brush_frac=profile.brush_min_diameter_frac)
+    plan = build_paint_plan(src, StyleConfig(), rcfg, profile, TIMING_PRESETS["balanced"])
+
+    # Replay strokes with exact hard-edged 706px Roblox widths
+    res_real = 706
+    replayed = np.full((res_real, res_real, 3), 255, dtype=np.uint8)
+    for s in plan.strokes:
+        if s.is_bucket_fill or not s.points:
+            continue
+        t = profile.slider_fraction_for_diameter(s.brush_diameter_frac)
+        dpx = max(1, int(round((0.0056 + t * (0.112 - 0.0056)) * res_real)))
+        cv_t = max(1, (dpx - 1) & ~1)
+        pts = np.round(np.asarray(s.points, dtype=np.float32) * (res_real - 1)).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(replayed, [pts], False, (int(s.color_rgb[0]), int(s.color_rgb[1]), int(s.color_rgb[2])), thickness=cv_t, lineType=cv2.LINE_8)
+
+    # Check eroded interior of hair dome has < 1.5% pure-white holes!
+    from roart.engine.renderer import _compute_safe_inset_square
+    ix_f, iy_f, side_f, _, _ = _compute_safe_inset_square(320, 320, "contain")
+    px0 = int(round(ix_f * res_real))
+    py0 = int(round(iy_f * res_real))
+    ps = int(round(side_f * res_real))
+    box = replayed[py0 : py0 + ps, px0 : px0 + ps]
+    ref_mask = cv2.resize(hair_mask.astype(np.uint8), (ps, ps), interpolation=cv2.INTER_NEAREST)
+    inner_hair = cv2.erode(ref_mask, np.ones((15, 15), np.uint8)) > 0
+    white_holes = (box.min(axis=2) > 245) & inner_hair
+    hole_pct = 100.0 * float(white_holes.sum()) / float(max(1, inner_hair.sum()))
+    assert hole_pct < 1.5, f"Textured curly hair still had {hole_pct:.2f}% white holes!"

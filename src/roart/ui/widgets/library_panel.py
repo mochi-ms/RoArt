@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QFont, QPixmap
+from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -359,8 +359,150 @@ class _LibraryCard(QFrame):
         outer.addLayout(act_row)
 
 
+def _open_file_default_app(path: Path) -> None:
+    if not path.exists():
+        return
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except Exception:
+        pass
+
+
+class _VideoCard(QFrame):
+    """Compact studio library card for auto-recorded MP4/AVI whiteboard videos."""
+
+    play_requested = Signal(str)
+    export_requested = Signal(str)
+    delete_requested = Signal(str)
+
+    def __init__(self, video_path: Path, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._path = video_path
+        self.setObjectName("InfoBox")
+        self.setStyleSheet(
+            f"""
+            QFrame#InfoBox {{
+                background-color: {COLORS['bg_recessed']};
+                border: 1px solid {COLORS['border']};
+                border-radius: 6px;
+            }}
+            QFrame#InfoBox:hover {{
+                border-color: {COLORS['border_hover']};
+                background-color: #161920;
+            }}
+            """
+        )
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(7, 7, 7, 6)
+        outer.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+
+        thumb = QLabel(self)
+        thumb.setFixedSize(48, 48)
+        thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        thumb.setStyleSheet(
+            f"background-color: #0D0E11; border: 1px solid {COLORS['border_subtle']}; border-radius: 4px;"
+        )
+        pm_set = False
+        try:
+            from roart.recorder import extract_video_thumbnail_rgb
+
+            arr = extract_video_thumbnail_rgb(video_path, max_dim=92)
+            if arr is not None and arr.size > 0:
+                h, w = arr.shape[:2]
+                qimg = QImage(arr.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+                pm = QPixmap.fromImage(qimg)
+                if not pm.isNull():
+                    thumb.setPixmap(
+                        pm.scaled(
+                            46,
+                            46,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    )
+                    pm_set = True
+        except Exception:
+            pm_set = False
+        if not pm_set:
+            thumb.setPixmap(svg_icon("video", "#8E96A4", 20).pixmap(20, 20))
+        thumb.setCursor(Qt.CursorShape.PointingHandCursor)
+        thumb.mousePressEvent = lambda _e: self.play_requested.emit(str(video_path))  # type: ignore[method-assign]
+        top.addWidget(thumb)
+
+        meta_col = QVBoxLayout()
+        meta_col.setContentsMargins(0, 0, 0, 0)
+        meta_col.setSpacing(2)
+
+        title_lbl = QLabel(video_path.stem, self)
+        title_lbl.setFont(make_ui_font(11, QFont.Weight.DemiBold))
+        title_lbl.setStyleSheet(f"color: {COLORS['text_primary']};")
+        title_lbl.setMinimumWidth(0)
+        title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        title_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        title_lbl.mousePressEvent = lambda _e: self.play_requested.emit(str(video_path))  # type: ignore[method-assign]
+        meta_col.addWidget(title_lbl)
+
+        try:
+            st = video_path.stat()
+            size_mb = st.st_size / (1024.0 * 1024.0)
+            size_txt = f"{size_mb:.1f} MB" if size_mb >= 0.1 else f"{max(1, st.st_size // 1024)} KB"
+        except Exception:
+            size_txt = ""
+        sub_lbl = QLabel(f"{video_path.suffix.lstrip('.').upper()} · {size_txt}", self)
+        sub_lbl.setFont(make_mono_font(9))
+        sub_lbl.setStyleSheet(f"color: {COLORS['text_muted']};")
+        meta_col.addWidget(sub_lbl)
+        top.addLayout(meta_col, 1)
+        outer.addLayout(top)
+
+        act_row = QHBoxLayout()
+        act_row.setContentsMargins(0, 0, 0, 0)
+        act_row.setSpacing(4)
+
+        btn_play = QPushButton("영상 재생", self)
+        btn_play.setProperty("variant", "subtle")
+        btn_play.setFixedHeight(23)
+        btn_play.setIcon(svg_icon("play", "#C9CFD9", 11))
+        btn_play.setIconSize(QSize(11, 11))
+        btn_play.setFont(make_ui_font(10, QFont.Weight.Medium))
+        btn_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_play.clicked.connect(lambda: self.play_requested.emit(str(video_path)))
+        act_row.addWidget(btn_play, 1)
+
+        btn_exp = QPushButton(self)
+        btn_exp.setProperty("variant", "subtle")
+        btn_exp.setFixedSize(25, 23)
+        btn_exp.setIcon(svg_icon("download", "#C9CFD9", 12))
+        btn_exp.setIconSize(QSize(12, 12))
+        btn_exp.setToolTip("영상 파일 내보내기")
+        btn_exp.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_exp.clicked.connect(lambda: self.export_requested.emit(str(video_path)))
+        act_row.addWidget(btn_exp)
+
+        btn_del = QPushButton(self)
+        btn_del.setProperty("variant", "subtle")
+        btn_del.setFixedSize(25, 23)
+        btn_del.setIcon(svg_icon("trash", "#E07070", 12))
+        btn_del.setIconSize(QSize(12, 12))
+        btn_del.setToolTip("영상 삭제")
+        btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_del.clicked.connect(lambda: self.delete_requested.emit(str(video_path)))
+        act_row.addWidget(btn_del)
+
+        outer.addLayout(act_row)
+
+
 class LibraryPanel(QWidget):
-    """Full library management panel (도안 보관함 + 완성 스샷) with Add/Edit/Delete/Export."""
+    """Full library management panel (도안 보관함 + 완성 스샷 + 녹화 영상) with CRUD."""
 
     item_load_requested = Signal(object)  # LibraryItem
     save_current_requested = Signal()
@@ -378,10 +520,10 @@ class LibraryPanel(QWidget):
         lay.setContentsMargins(14, 4, 14, 14)
         lay.setSpacing(7)
 
-        lay.addWidget(SectionHeader("라이브러리 · 스샷 관리", self))
+        lay.addWidget(SectionHeader("라이브러리 · 스샷 · 녹화", self))
 
         self._seg_kind = SegmentedControl(
-            [("artwork", "도안 보관함"), ("capture", "완성 스샷")],
+            [("artwork", "도안"), ("capture", "스샷"), ("video", "녹화 영상")],
             parent=self,
         )
         self._seg_kind.changed.connect(self._on_kind_changed)
@@ -415,6 +557,15 @@ class LibraryPanel(QWidget):
         self._btn_snap_now.clicked.connect(self.manual_capture_requested.emit)
         self._btn_snap_now.setVisible(False)
         act_top.addWidget(self._btn_snap_now, 1)
+
+        self._btn_open_videos = QPushButton("녹화 폴더 열기", self)
+        self._btn_open_videos.setProperty("variant", "subtle")
+        self._btn_open_videos.setIcon(svg_icon("video", "#D4D8E1", 13))
+        self._btn_open_videos.setIconSize(QSize(13, 13))
+        self._btn_open_videos.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_open_videos.clicked.connect(self._open_active_folder)
+        self._btn_open_videos.setVisible(False)
+        act_top.addWidget(self._btn_open_videos, 1)
 
         btn_folder = QPushButton(self)
         btn_folder.setProperty("variant", "subtle")
@@ -491,15 +642,20 @@ class LibraryPanel(QWidget):
         self.refresh()
 
     def set_active_kind(self, kind: str) -> None:
-        if kind in ("artwork", "capture"):
+        if kind in ("artwork", "capture", "video"):
             self._seg_kind.set_value(kind, emit=True)
 
     def _on_kind_changed(self, kind: str) -> None:
         self._active_kind = kind
         is_art = kind == "artwork"
+        is_cap = kind == "capture"
+        is_vid = kind == "video"
         self._btn_add_files.setVisible(is_art)
         self._btn_save_cur.setVisible(is_art)
-        self._btn_snap_now.setVisible(not is_art)
+        self._btn_snap_now.setVisible(is_cap)
+        self._btn_open_videos.setVisible(is_vid)
+        self._btn_fav_filter.setVisible(not is_vid)
+        self._seg_sort.setVisible(not is_vid)
         self.refresh()
 
     def _on_sort_changed(self, mode: str) -> None:
@@ -514,11 +670,12 @@ class LibraryPanel(QWidget):
         self.refresh()
 
     def _open_active_folder(self) -> None:
-        folder = (
-            self._store.artworks_dir
-            if self._active_kind == "artwork"
-            else self._store.captures_dir
-        )
+        if self._active_kind == "artwork":
+            folder = self._store.artworks_dir
+        elif self._active_kind == "video":
+            folder = self._store.videos_dir
+        else:
+            folder = self._store.captures_dir
         _open_folder_in_explorer(folder)
 
     def _add_artwork_files(self) -> None:
@@ -601,12 +758,67 @@ class LibraryPanel(QWidget):
         self._store.update_item(item_id, favorite=fav)
         self.refresh()
 
+    def _on_video_play(self, path_str: str) -> None:
+        _open_file_default_app(Path(path_str))
+
+    def _on_video_export(self, path_str: str) -> None:
+        src = Path(path_str)
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "녹화 영상 내보내기",
+            src.name,
+            f"Video (*{src.suffix})",
+        )
+        if dest:
+            out = self._store.export_video(src, dest)
+            if out is not None:
+                self.status_message.emit(f"영상 내보내기 완료: {out.name}")
+
+    def _on_video_delete(self, path_str: str) -> None:
+        src = Path(path_str)
+        reply = QMessageBox.question(
+            self,
+            "녹화 영상 삭제",
+            f"'{src.name}' 녹화 영상 파일을 삭제할까요?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self._store.delete_video(src)
+            self.refresh()
+            self.status_message.emit(f"'{src.name}' 삭제됨")
+
     def refresh(self) -> None:
         while self._cards_lay.count():
             child = self._cards_lay.takeAt(0)
             w = child.widget()
             if w is not None:
                 w.deleteLater()
+
+        if self._active_kind == "video":
+            videos = self._store.list_videos(query=self._search_edit.text())
+            self._count_lbl.setText(f"{len(videos)}개 영상")
+            if not videos:
+                empty_lbl = QLabel(
+                    "저장된 녹화 영상이 없습니다.\n'그리기 중 자동 영상 녹화'가 켜져 있으면 실행 시 자동 저장됩니다.",
+                    self._cards_host,
+                )
+                empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                empty_lbl.setWordWrap(True)
+                empty_lbl.setFont(make_ui_font(10))
+                empty_lbl.setStyleSheet(
+                    f"color: {COLORS['text_muted']}; background-color: {COLORS['bg_recessed']}; "
+                    f"border: 1px dashed {COLORS['border']}; border-radius: 6px; padding: 18px 10px;"
+                )
+                self._cards_lay.addWidget(empty_lbl)
+                return
+            for vp in videos:
+                card = _VideoCard(vp, self._cards_host)
+                card.play_requested.connect(self._on_video_play)
+                card.export_requested.connect(self._on_video_export)
+                card.delete_requested.connect(self._on_video_delete)
+                self._cards_lay.addWidget(card)
+            return
 
         items = self._store.list_items(
             kind=self._active_kind,  # type: ignore[arg-type]

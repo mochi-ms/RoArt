@@ -171,10 +171,12 @@ class MockRobloxPodiumsWhiteboard:
                             canvas[:] = 255
                             report.trash_wipes += 1
                     pt = to_canvas_px(cur_x, cur_y)
+                    b_px = brush_px()
+                    cv_t = 1 if b_px <= 2 else max(2, (b_px - 1) & ~1)
                     if last_draw_pt is not None:
-                        cv2.line(canvas, last_draw_pt, pt, color_rgb, brush_px(), cv2.LINE_AA)
+                        cv2.line(canvas, last_draw_pt, pt, color_rgb, cv_t, cv2.LINE_8)
                     else:
-                        cv2.circle(canvas, pt, max(1, brush_px() // 2), color_rgb, -1, cv2.LINE_AA)
+                        cv2.line(canvas, pt, pt, color_rgb, cv_t, cv2.LINE_8)
                     last_draw_pt = pt
 
             elif etype == "left_down":
@@ -247,17 +249,19 @@ class MockRobloxPodiumsWhiteboard:
                                 )
                                 if dist > 3.0:
                                     report.stray_bridge_count += 1
+                                    b_px = brush_px()
+                                    cv_t = 1 if b_px <= 2 else max(2, (b_px - 1) & ~1)
                                     cv2.line(
                                         canvas,
                                         last_up_draw_pt,
                                         pt,
                                         color_rgb,
-                                        brush_px(),
-                                        cv2.LINE_AA,
+                                        cv_t,
+                                        cv2.LINE_8,
                                     )
-                            cv2.circle(
-                                canvas, pt, max(1, brush_px() // 2), color_rgb, -1, cv2.LINE_AA
-                            )
+                            b_px = brush_px()
+                            cv_t = 1 if b_px <= 2 else max(2, (b_px - 1) & ~1)
+                            cv2.line(canvas, pt, pt, color_rgb, cv_t, cv2.LINE_8)
                             last_draw_pt = pt
                             report.strokes_rendered += 1
 

@@ -137,5 +137,77 @@ def test_mainwindow_headless_with_library_and_icon_controls() -> None:
     win = MainWindow()
     assert win._tab_bar._labels == ["간편 모드", "라이브러리", "전문가 설정"]
     assert win._stack.count() == 3
+    win._library_panel.set_active_kind("video")
+    assert win._library_panel._active_kind == "video"
+    win._mini_hud.set_recording(True)
+    assert win._mini_hud._recording is True
+    win._mini_hud.set_recording(False)
     win.close()
     app.processEvents()
+
+
+def test_auto_video_recorder_and_library_video_management(tmp_path: Path) -> None:
+    import time
+    import cv2
+    from roart.recorder import (
+        WhiteboardVideoRecorder,
+        compute_recording_bbox,
+        extract_video_thumbnail_rgb,
+    )
+
+    prof = default_podiums_profile()
+    bbox = compute_recording_bbox(prof, (0, 0, 1920, 1080))
+    bx0, by0, bx1, by1 = bbox
+    # Recording bbox must span BOTH whiteboard left edge AND right color-picker panel
+    assert bx0 <= int(prof.canvas_rect.x0 * 1920)
+    assert bx1 >= int(prof.value_bar.x1 * 1920)
+    assert by0 <= int(prof.canvas_rect.y0 * 1080)
+    assert by1 >= int(prof.hex_input.y * 1080)
+
+    store = LibraryStore(tmp_path / "library")
+    extra_dir = tmp_path / "extra_vids"
+    frame_idx = {"n": 0}
+
+    def fake_capture(_bbox: tuple[int, int, int, int]) -> np.ndarray:
+        frame_idx["n"] += 1
+        val = (frame_idx["n"] * 25) % 255
+        img = np.full((240, 360, 3), (val, 120, 200), dtype=np.uint8)
+        return img
+
+    rec = WhiteboardVideoRecorder(frame_capturer=fake_capture)
+    rec.update_status(12, 100, "Brush 3", "#FF3344", "running")
+    rec.start(
+        bbox=(0, 0, 360, 240),
+        output_dir=store.videos_dir,
+        title_stem="hikakin_test",
+        fps=15.0,
+        max_width=640,
+        extra_export_dir=extra_dir,
+    )
+    time.sleep(0.45)
+    res = rec.stop(timeout_s=3.0)
+
+    assert res is not None, f"Recording failed: {rec.last_error}"
+    assert res.file_path.is_file()
+    assert res.frame_count >= 4
+    assert res.file_size_bytes > 500
+    assert res.height == 240 + WhiteboardVideoRecorder.FOOTER_HEIGHT
+    assert len(list(extra_dir.glob(f"*{res.file_path.suffix}"))) == 1
+
+    # Verify OpenCV can read back the video + thumbnail extractor works
+    cap = cv2.VideoCapture(str(res.file_path))
+    assert cap.isOpened()
+    ok, fr = cap.read()
+    cap.release()
+    assert ok and fr is not None and fr.shape[1] == 360
+
+    thumb = extract_video_thumbnail_rgb(res.file_path, max_dim=80)
+    assert thumb is not None and thumb.ndim == 3 and max(thumb.shape[:2]) <= 80
+
+    # Verify LibraryStore video listing, export, and delete
+    vids = store.list_videos(query="hikakin")
+    assert len(vids) == 1
+    exp = store.export_video(vids[0], tmp_path / "exported_vid.mp4")
+    assert exp is not None and exp.is_file()
+    assert store.delete_video(vids[0]) is True
+    assert len(store.list_videos()) == 0

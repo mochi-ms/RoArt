@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 
 from roart.app_icon import AppSettings, AppSettingsStore, create_custom_icon_shortcut
 from roart.library import LibraryItem, LibraryStore, compute_capture_bbox
+from roart.recorder import RecordingResult, WhiteboardVideoRecorder, compute_recording_bbox
 from roart.models import (
     PaintPlan,
     RenderConfig,
@@ -449,6 +450,8 @@ class MainWindow(QMainWindow):
         self._app_settings_store = AppSettingsStore()
         self._app_settings: AppSettings = self._app_settings_store.load()
         self._exec_was_diagnostic: bool = False
+        self._recorder: WhiteboardVideoRecorder | None = None
+        self._record_session_id: int = 0
         prof = self.active_profile()
 
         self._style_cfg = StyleConfig()  # fit_mode="contain", style_mode="original"
@@ -761,6 +764,15 @@ class MainWindow(QMainWindow):
         self._tog_auto_capture_easy.toggled.connect(self._on_auto_capture_toggled)
         lay.addWidget(self._tog_auto_capture_easy)
 
+        self._tog_auto_record_easy = ToggleRow(
+            "그리기 중 자동 영상 녹화",
+            checked=self._app_settings.auto_record_enabled,
+            subtitle="화이트보드·브러시·색상창 전체를 MP4로 자동 녹화",
+            parent=page,
+        )
+        self._tog_auto_record_easy.toggled.connect(self._on_auto_record_toggled)
+        lay.addWidget(self._tog_auto_record_easy)
+
         # Custom draw_rect active status strip (shown only when profile.draw_rect is set)
         self._draw_rect_bar = QFrame(page)
         self._draw_rect_bar.setObjectName("DrawRectBar")
@@ -954,13 +966,13 @@ class MainWindow(QMainWindow):
         self._sl_color_ms = StudioSlider("색상 전환", 40, 200, 95, step=5, suffix=" ms", parent=page)
         self._sl_min_brush = StudioSlider(
             "최소 브러시 비율",
-            0.50,
+            0.45,
             3.00,
-            0.65,
-            step=0.05,
+            0.56,
+            step=0.02,
             decimals=2,
             suffix=" %",
-            caption="Podiums 3~60 브러시 기준 기본값 0.65%",
+            caption="Podiums 3~60 브러시 실측 기본값 0.56%",
             parent=page,
         )
 
@@ -1027,8 +1039,8 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(btn_restore)
         lay.addLayout(btn_row)
 
-        # 앱 설정 · 자동 스샷 · 프로그램 사진 변경
-        lay.addWidget(SectionHeader("앱 설정 · 자동 스샷 · 아이콘", page))
+        # 앱 설정 · 자동 스샷 · 자동 녹화 · 프로그램 사진 변경
+        lay.addWidget(SectionHeader("앱 설정 · 스샷 · 녹화 · 아이콘", page))
 
         self._tog_auto_capture_expert = ToggleRow(
             "완료 시 비율 맞춤 자동 스샷 저장",
@@ -1041,7 +1053,7 @@ class MainWindow(QMainWindow):
 
         cap_dir_row = QHBoxLayout()
         cap_dir_row.setSpacing(6)
-        btn_cap_dir = QPushButton("추가 저장 폴더", page)
+        btn_cap_dir = QPushButton("스샷 추가 폴더", page)
         btn_cap_dir.setProperty("variant", "subtle")
         btn_cap_dir.setIcon(svg_icon("folder", "#C9CFD9", 13))
         btn_cap_dir.setIconSize(QSize(13, 13))
@@ -1056,6 +1068,33 @@ class MainWindow(QMainWindow):
         self._lbl_cap_dir.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         cap_dir_row.addWidget(self._lbl_cap_dir, 1)
         lay.addLayout(cap_dir_row)
+
+        self._tog_auto_record_expert = ToggleRow(
+            "그리기 중 자동 영상 녹화 (MP4)",
+            checked=self._app_settings.auto_record_enabled,
+            subtitle="캔버스·슬라이더·색상 피커 전체를 10fps MP4로 저장",
+            parent=page,
+        )
+        self._tog_auto_record_expert.toggled.connect(self._on_auto_record_toggled)
+        lay.addWidget(self._tog_auto_record_expert)
+
+        rec_dir_row = QHBoxLayout()
+        rec_dir_row.setSpacing(6)
+        btn_rec_dir = QPushButton("녹화 추가 폴더", page)
+        btn_rec_dir.setProperty("variant", "subtle")
+        btn_rec_dir.setIcon(svg_icon("video", "#C9CFD9", 13))
+        btn_rec_dir.setIconSize(QSize(13, 13))
+        btn_rec_dir.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_rec_dir.clicked.connect(self._choose_record_export_dir)
+        rec_dir_row.addWidget(btn_rec_dir)
+
+        self._lbl_rec_dir = QLabel(self._format_record_dir_label(), page)
+        self._lbl_rec_dir.setFont(make_mono_font(9))
+        self._lbl_rec_dir.setStyleSheet(f"color: {COLORS['text_muted']};")
+        self._lbl_rec_dir.setMinimumWidth(0)
+        self._lbl_rec_dir.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        rec_dir_row.addWidget(self._lbl_rec_dir, 1)
+        lay.addLayout(rec_dir_row)
 
         icon_row = QHBoxLayout()
         icon_row.setSpacing(6)
@@ -1646,11 +1685,17 @@ class MainWindow(QMainWindow):
 
     def _begin_execution(self, diagnostic_only: bool) -> None:
         self._exec_was_diagnostic = bool(diagnostic_only)
+        self._stop_auto_recording()
+        self._record_session_id += 1
+        rec_session_id = self._record_session_id
+        will_record = (not diagnostic_only) and self._app_settings.auto_record_enabled
+
         self._status_ind.set_status("drawing", "테스트 중" if diagnostic_only else "그리는 중")
         self._start_hotkeys()
 
         self._mini_hud.position_top_center()
         total = 5 if diagnostic_only else len(self._plan.strokes if self._plan else [])
+        self._mini_hud.set_recording(will_record)
         self._mini_hud.update_progress(
             {
                 "stroke_index": 0,
@@ -1663,6 +1708,9 @@ class MainWindow(QMainWindow):
         )
         self._mini_hud.show()
         self.showMinimized()
+
+        if will_record:
+            QTimer.singleShot(260, lambda sid=rec_session_id: self._start_auto_recording(sid))
 
         worker = _ExecutionWorker(
             profile=self.active_profile(),
@@ -1678,6 +1726,59 @@ class MainWindow(QMainWindow):
         self._exec_worker = worker
         self._update_action_states()
         worker.start()
+
+    def _active_screen_rect(self) -> tuple[int, int, int, int]:
+        from roart.automation.win32_input import Win32InputBackend
+
+        prof = self.active_profile()
+        if prof.monitor_width > 0 and prof.monitor_height > 0:
+            return (
+                int(prof.monitor_left),
+                int(prof.monitor_top),
+                int(prof.monitor_width),
+                int(prof.monitor_height),
+            )
+        return Win32InputBackend().screen_rect()
+
+    def _start_auto_recording(self, session_id: int) -> None:
+        if session_id != self._record_session_id:
+            return
+        if self._exec_worker is None or not self._exec_worker.isRunning():
+            self._mini_hud.set_recording(False)
+            return
+        try:
+            prof = self.active_profile()
+            scr_rect = self._active_screen_rect()
+            bbox = compute_recording_bbox(prof, scr_rect)
+            stem = Path(self._source_name).stem if self._source_name else "whiteboard"
+            rec = WhiteboardVideoRecorder()
+            total = len(self._plan.strokes) if self._plan is not None else 0
+            rec.update_status(0, total, "Init", "", "countdown")
+            rec.start(
+                bbox=bbox,
+                output_dir=self._library.videos_dir,
+                title_stem=stem,
+                fps=10.0,
+                max_width=1024,
+                extra_export_dir=self._app_settings.auto_record_dir or None,
+            )
+            self._recorder = rec
+            self._mini_hud.set_recording(True)
+        except Exception:
+            self._recorder = None
+            self._mini_hud.set_recording(False)
+
+    def _stop_auto_recording(self) -> RecordingResult | None:
+        self._record_session_id += 1
+        rec = self._recorder
+        self._recorder = None
+        self._mini_hud.set_recording(False)
+        if rec is None:
+            return None
+        try:
+            return rec.stop(timeout_s=4.0)
+        except Exception:
+            return None
 
     def _start_hotkeys(self) -> None:
         self._stop_hotkeys()
@@ -1714,6 +1815,28 @@ class MainWindow(QMainWindow):
 
     def _on_exec_progress(self, progress: Any) -> None:
         self._mini_hud.update_progress(progress)
+        if self._recorder is not None and self._recorder.is_recording:
+            if isinstance(progress, dict):
+                s_idx = int(progress.get("stroke_index", 0) or 0)
+                s_tot = int(progress.get("total_strokes", 0) or 0)
+                rgb = progress.get("current_color_rgb", (255, 255, 255)) or (255, 255, 255)
+                p_txt = str(progress.get("current_pass", "") or "")
+                st = str(progress.get("state", "running") or "running")
+            else:
+                s_idx = int(getattr(progress, "stroke_index", 0) or 0)
+                s_tot = int(getattr(progress, "total_strokes", 0) or 0)
+                rgb = getattr(progress, "current_color_rgb", (255, 255, 255)) or (255, 255, 255)
+                p_txt = str(getattr(progress, "current_pass", "") or "")
+                st = str(getattr(progress, "state", "running") or "running")
+            hex_c = f"#{int(rgb[0]):02X}{int(rgb[1]):02X}{int(rgb[2]):02X}"
+            # Convert Korean pass string (e.g. "브러시 3 · #AABBCC") to clean ASCII for video footer
+            brush_ascii = ""
+            if "브러시" in p_txt:
+                parts = p_txt.split("·")[0].replace("브러시", "").strip()
+                brush_ascii = f"Brush {parts}" if parts else "Brush"
+            elif "채우기" in p_txt:
+                brush_ascii = "Bucket"
+            self._recorder.update_status(s_idx, s_tot, brush_ascii, hex_c, st)
 
     def _on_exec_finished(self, state: str, message: str, stroke_count: int, elapsed_s: float) -> None:
         should_capture = (
@@ -1721,14 +1844,17 @@ class MainWindow(QMainWindow):
             and not self._exec_was_diagnostic
             and self._app_settings.auto_capture_enabled
         )
-        if should_capture:
+        has_recorder = self._recorder is not None
+        if should_capture or has_recorder:
             # Keep RoArt minimized & hide MiniHUD briefly so Roblox whiteboard is 100% unobstructed!
             self._stop_hotkeys()
             self._mini_hud.hide()
             self._exec_worker = None
             QTimer.singleShot(
                 260,
-                lambda: self._finalize_auto_capture(message, stroke_count, elapsed_s),
+                lambda: self._finalize_post_execution(
+                    message, stroke_count, elapsed_s, should_capture
+                ),
             )
             return
 
@@ -1737,25 +1863,43 @@ class MainWindow(QMainWindow):
         self._telemetry_lbl.setText(message)
         QTimer.singleShot(2500, self._update_telemetry)
 
-    def _finalize_auto_capture(self, message: str, stroke_count: int, elapsed_s: float) -> None:
+    def _finalize_post_execution(
+        self,
+        message: str,
+        stroke_count: int,
+        elapsed_s: float,
+        should_capture: bool,
+    ) -> None:
         saved_item: LibraryItem | None = None
-        try:
-            saved_item = self._capture_whiteboard_now(
-                stroke_count=stroke_count,
-                elapsed_s=elapsed_s,
-            )
-        except Exception:
-            saved_item = None
+        if should_capture:
+            try:
+                saved_item = self._capture_whiteboard_now(
+                    stroke_count=stroke_count,
+                    elapsed_s=elapsed_s,
+                )
+            except Exception:
+                saved_item = None
+
+        rec_res = self._stop_auto_recording()
+        if rec_res is not None:
+            self._library_panel.refresh()
 
         self._cleanup_after_execution()
         self._status_ind.set_status("ready", "완료됨")
+
+        notes: list[str] = []
         if saved_item is not None:
-            self._telemetry_lbl.setText(
-                f"완료 · 비율 맞춤 스샷 자동 저장됨 ({saved_item.width}x{saved_item.height})"
-            )
+            notes.append(f"스샷 ({saved_item.width}x{saved_item.height})")
+        if rec_res is not None:
+            mb = rec_res.file_size_bytes / (1024.0 * 1024.0)
+            sz_txt = f"{mb:.1f} MB" if mb >= 0.1 else f"{max(1, rec_res.file_size_bytes // 1024)} KB"
+            notes.append(f"녹화 영상 ({sz_txt})")
+
+        if notes:
+            self._telemetry_lbl.setText(f"완료 · {' + '.join(notes)} 자동 저장됨")
         else:
             self._telemetry_lbl.setText(message)
-        QTimer.singleShot(3500, self._update_telemetry)
+        QTimer.singleShot(4000, self._update_telemetry)
 
     def _capture_whiteboard_now(
         self,
@@ -1816,11 +1960,21 @@ class MainWindow(QMainWindow):
         d = self._app_settings.auto_capture_dir.strip()
         return d if d else "기본: ~/.roart/library/captures"
 
+    def _format_record_dir_label(self) -> str:
+        d = self._app_settings.auto_record_dir.strip()
+        return d if d else "기본: ~/.roart/library/videos"
+
     def _on_auto_capture_toggled(self, checked: bool) -> None:
         self._app_settings.auto_capture_enabled = bool(checked)
         self._app_settings_store.save(self._app_settings)
         self._tog_auto_capture_easy.set_checked(checked, emit=False)
         self._tog_auto_capture_expert.set_checked(checked, emit=False)
+
+    def _on_auto_record_toggled(self, checked: bool) -> None:
+        self._app_settings.auto_record_enabled = bool(checked)
+        self._app_settings_store.save(self._app_settings)
+        self._tog_auto_record_easy.set_checked(checked, emit=False)
+        self._tog_auto_record_expert.set_checked(checked, emit=False)
 
     def _choose_capture_export_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(
@@ -1833,6 +1987,18 @@ class MainWindow(QMainWindow):
             self._app_settings_store.save(self._app_settings)
             self._lbl_cap_dir.setText(self._format_capture_dir_label())
             self._flash_telemetry(f"스샷 추가 저장 폴더 설정됨: {Path(chosen).name}")
+
+    def _choose_record_export_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "녹화 영상 추가 저장 폴더 선택",
+            self._app_settings.auto_record_dir or str(Path.home() / "Videos"),
+        )
+        if chosen:
+            self._app_settings.auto_record_dir = chosen
+            self._app_settings_store.save(self._app_settings)
+            self._lbl_rec_dir.setText(self._format_record_dir_label())
+            self._flash_telemetry(f"녹화 추가 저장 폴더 설정됨: {Path(chosen).name}")
 
     def _save_current_to_library(self) -> None:
         if self._source_image is None:
@@ -1967,6 +2133,7 @@ class MainWindow(QMainWindow):
 
     def _cleanup_after_execution(self) -> None:
         self._stop_hotkeys()
+        self._stop_auto_recording()
         self._mini_hud.hide()
         self._exec_worker = None
         if self.isMinimized():
@@ -1977,6 +2144,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self._stop_hotkeys()
+        self._stop_auto_recording()
         if self._exec_worker is not None and self._exec_worker.isRunning():
             self._exec_worker.request_stop()
             self._exec_worker.wait(1200)

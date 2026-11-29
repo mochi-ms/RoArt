@@ -1439,17 +1439,20 @@ class DrawingExecutor:
                         cur_x, cur_y = nx, ny
                         idx += 1
 
-                # CRITICAL PODIUMS ANTI-BRIDGE GUARD:
-                # Roblox Podiums ignores micro-drags < 4px and leaves `lastPos` uncleared on InputEnded,
-                # causing the NEXT stroke to connect back to this dot with a straight wireframe line!
-                # Guarantee >= 5px cumulative drag across >= 2 moves (>= 18ms) via a tight out-and-back
-                # micro-tick (looks like a clean 1-brush dot while ALWAYS registering & clearing lastPos!).
+                # CRITICAL PODIUMS ANTI-BRIDGE & ANTI-DROP GUARD:
+                # 1) Roblox Podiums ignores micro-drags < 4px and can leave `lastPos` uncleared.
+                # 2) If an out-and-back nudge returns to `cur_x` within the SAME 16.7ms 60fps frame,
+                #    Roblox polls 0px net displacement and DROPS the entire dot (causing speckled hair!).
+                # Hold the 4px apex for >= 1 full render frame (frame_ms + 5ms ~ 22ms) so Roblox
+                # ALWAYS registers the stroke cleanly AND clears lastPos on InputEnded!
                 if (
                     not self._stop_event.is_set()
                     and not paused_mid_stroke
                     and (drag_travel_px < 5.0 or drag_steps < 2)
                 ):
-                    nudge = max(3, int(round(max(timing.min_drag_for_dot_px, 3.0))))
+                    nudge = max(4, int(round(max(timing.min_drag_for_dot_px, 4.0))))
+                    frame_ms_tick = 1000.0 / max(24, int(timing.target_fps))
+                    apex_hold_ms = max(float(timing.drag_step_ms), frame_ms_tick + 5.0)
                     cx1 = cx0 + cw
                     cy1 = cy0 + ch
                     for nx, ny in (
@@ -1460,19 +1463,19 @@ class DrawingExecutor:
                     ):
                         if cx0 <= nx <= cx1 and cy0 <= ny <= cy1:
                             if not self._is_pixel_in_safe_zone(nx, ny, cx0, cy0, cw, ch, zones):
-                                tick_ms = max(float(timing.drag_step_ms), 9.0)
                                 self._move_tracked(nx, ny)
-                                self.backend.sleep_ms(tick_ms)
-                                drag_time_ms += tick_ms
+                                self.backend.sleep_ms(apex_hold_ms)
+                                drag_time_ms += apex_hold_ms
                                 if not self._stop_event.is_set():
                                     self._move_tracked(cur_x, cur_y)
-                                    self.backend.sleep_ms(tick_ms)
-                                    drag_time_ms += tick_ms
+                                    ret_ms = max(float(timing.drag_step_ms), 10.0)
+                                    self.backend.sleep_ms(ret_ms)
+                                    drag_time_ms += ret_ms
                                 break
 
-                # Ensure active drag spans at least 1 full 60fps Roblox InputChanged frame (>= 18ms)
-                if not self._stop_event.is_set() and not paused_mid_stroke and drag_time_ms < 18.0:
-                    self.backend.sleep_ms(18.0 - drag_time_ms)
+                # Ensure active drag spans at least 1 full 60fps Roblox InputChanged frame (>= 20ms)
+                if not self._stop_event.is_set() and not paused_mid_stroke and drag_time_ms < 20.0:
+                    self.backend.sleep_ms(20.0 - drag_time_ms)
 
                 # Step 4: Dwell cleanly at the stroke endpoint before releasing
                 if not self._stop_event.is_set():
