@@ -364,3 +364,83 @@ def test_human_artist_order_sketch_part_separation_and_anti_hairy_lineart() -> N
     assert fine_hair and fine_el and fine_er, "Expected hair, left eye, and right eye fine strokes"
     assert max(fine_hair) < min(fine_el), "Hair fine detail must finish before Left Eye (never jump hair <-> eye)!"
     assert max(fine_el) < min(fine_er), "Left Eye must finish completely before moving to Right Eye!"
+
+
+def test_lineart_character_skeleton_ink_first_zero_aa_dust_and_multi_char_order() -> None:
+    """3 hand-holding cartoon characters must draw clean vector ink FIRST, Char 0->1->2, with 0 AA dust."""
+    # Synthesize 3 cute hand-holding Chiikawa-like characters on crisp white canvas (drawn with LINE_AA
+    # so realistic anti-aliased gray halo rings surround every black outline!).
+    img = np.full((384, 576, 3), 255, dtype=np.uint8)
+    centers = [(115, 225), (288, 225), (460, 225)]
+
+    # Colored interior fills first (blue ribbon on Char 0, cream body on Char 2, pink cheeks on all 3)
+    cv2.ellipse(img, (115, 138), (58, 28), 0, 0, 360, (115, 165, 195), -1, cv2.LINE_AA)
+    cv2.ellipse(img, (460, 225), (86, 82), 0, 0, 360, (250, 240, 200), -1, cv2.LINE_AA)
+    for cx, cy in centers:
+        cv2.ellipse(img, (cx - 40, cy + 12), (16, 10), 0, 0, 360, (248, 186, 198), -1, cv2.LINE_AA)
+        cv2.ellipse(img, (cx + 40, cy + 12), (16, 10), 0, 0, 360, (248, 186, 198), -1, cv2.LINE_AA)
+
+    # Thick crisp black outlines + hand-holding bridges between Char 0-1 and Char 1-2
+    for cx, cy in centers:
+        cv2.ellipse(img, (cx, cy), (86, 82), 0, 0, 360, (10, 10, 10), 6, cv2.LINE_AA)
+        # Cute eyes & smile
+        cv2.circle(img, (cx - 24, cy - 8), 8, (10, 10, 10), -1, cv2.LINE_AA)
+        cv2.circle(img, (cx + 24, cy - 8), 8, (10, 10, 10), -1, cv2.LINE_AA)
+        cv2.circle(img, (cx - 26, cy - 10), 2, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.circle(img, (cx + 22, cy - 10), 2, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.ellipse(img, (cx, cy + 14), (14, 9), 0, 0, 180, (10, 10, 10), 4, cv2.LINE_AA)
+    # Ribbon outline on Char 0 & tall bunny ears on Char 2
+    cv2.ellipse(img, (115, 138), (58, 28), 0, 0, 360, (10, 10, 10), 6, cv2.LINE_AA)
+    cv2.ellipse(img, (442, 100), (14, 48), 0, 0, 360, (10, 10, 10), 6, cv2.LINE_AA)
+    cv2.ellipse(img, (478, 100), (14, 48), 0, 0, 360, (10, 10, 10), 6, cv2.LINE_AA)
+    # Hand-holding bridges connecting all 3 bodies
+    cv2.line(img, (198, 240), (206, 240), (10, 10, 10), 6, cv2.LINE_AA)
+    cv2.line(img, (370, 240), (378, 240), (10, 10, 10), 6, cv2.LINE_AA)
+
+    profile = default_podiums_profile()
+    timing = TIMING_PRESETS["balanced"]
+    rcfg = RenderConfig.from_preset("high", engine_mode="precision_rle", min_brush_frac=profile.brush_min_diameter_frac)
+    rcfg.drawing_order = "artist"
+    rcfg.add_under_sketch = True
+
+    plan = build_paint_plan(img, StyleConfig(fit_mode="contain"), rcfg, profile, timing)
+    assert plan.stats.ssim_score >= 0.90, f"Expected crisp SSIM >= 0.90, got {plan.stats.ssim_score:.4f}"
+
+    # 1. Primary vector ink (08_ink_primary) must run FIRST before ANY color fill (and zero broken 05_under_sketch!)
+    ink_idx = [i for i, s in enumerate(plan.strokes) if s.pass_name == "08_ink_primary"]
+    fill_idx = [i for i, s in enumerate(plan.strokes) if s.pass_name.startswith(("1", "2"))]
+    sketch_idx = [i for i, s in enumerate(plan.strokes) if s.pass_name == "05_under_sketch"]
+    assert len(ink_idx) >= 12, f"Expected clean primary vector ink strokes, got {len(ink_idx)}"
+    assert len(sketch_idx) == 0, "Lineart characters should draw clean primary ink directly without broken under-sketch!"
+    assert fill_idx and max(ink_idx) < min(fill_idx), "Primary vector ink must finish before color fills!"
+
+    # 2. Zero AA gray halo dust & zero invisible white fill bloat
+    gray_aa = [
+        s for s in plan.strokes
+        if not s.is_bucket_fill
+        and max(s.color_rgb) - min(s.color_rgb) <= 12
+        and 75 <= (sum(s.color_rgb) / 3.0) <= 235
+    ]
+    white_fills = [s for s in plan.strokes if s.pass_name.startswith(("1", "2")) and min(s.color_rgb) >= 246]
+    assert len(gray_aa) == 0, f"Expected 0 gray AA halo strokes, got {len(gray_aa)}"
+    assert len(white_fills) == 0, f"Expected 0 invisible white fill strokes, got {len(white_fills)}"
+
+    # 3. Multi-character hand-holding order: Char 0 completes before Char 1 completes before Char 2!
+    c0_ink = [i for i in ink_idx if plan.strokes[i].region_tag.startswith("char_0")]
+    c1_ink = [i for i in ink_idx if plan.strokes[i].region_tag.startswith("char_1")]
+    c2_ink = [i for i in ink_idx if plan.strokes[i].region_tag.startswith("char_2")]
+    assert c0_ink and c1_ink and c2_ink, "Expected all 3 hand-holding characters to be separated into char_0/1/2!"
+    assert max(c0_ink) < min(c1_ink), "Char 0 ink must finish before Char 1!"
+    assert max(c1_ink) < min(c2_ink), "Char 1 ink must finish before Char 2!"
+
+    # 4. Smooth flowing outlines (NOT chopped 2-4px RLE micro-ticks!)
+    ink_arcs_px = [
+        sum(
+            ((s.points[k][0] - s.points[k - 1][0]) ** 2 + (s.points[k][1] - s.points[k - 1][1]) ** 2) ** 0.5
+            for k in range(1, len(s.points))
+        )
+        * 384.0
+        for s in (plan.strokes[i] for i in ink_idx)
+        if len(s.points) >= 2
+    ]
+    assert float(np.percentile(ink_arcs_px, 90)) >= 28.0, "Expected long flowing vector curves on outlines!"

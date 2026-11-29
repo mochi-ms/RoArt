@@ -1968,6 +1968,13 @@ class DrawingExecutor:
                             if drag_step_ms_override is not None
                             else float(timing.drag_step_ms)
                         )
+                        # Natural wrist ease-in / ease-out on long flowing curves (zero robotic constant-velocity feel)
+                        if (
+                            bool(getattr(timing, "human_pacing", False))
+                            and total_pts >= 8
+                            and (drag_steps < 2 or (total_pts - idx) <= 2)
+                        ):
+                            eff_step_ms += 1.2
                         self.backend.sleep_ms(eff_step_ms)
                         drag_travel_px += seg_d
                         drag_steps += 1
@@ -1975,39 +1982,105 @@ class DrawingExecutor:
                         cur_x, cur_y = nx, ny
                         idx += 1
 
-                # CRITICAL PODIUMS ANTI-BRIDGE & ANTI-DROP GUARD:
+                # CRITICAL PODIUMS ANTI-BRIDGE & ANTI-WHISKER GUARD:
                 # 1) Roblox Podiums ignores micro-drags < 4px and can leave `lastPos` uncleared.
-                # 2) If an out-and-back nudge returns to `cur_x` within the SAME 16.7ms 60fps frame,
-                #    Roblox polls 0px net displacement and DROPS the entire dot (causing speckled hair!).
-                # Hold the 4px apex for >= 1 full render frame (frame_ms + 5ms ~ 22ms) so Roblox
-                # ALWAYS registers the stroke cleanly AND clears lastPos on InputEnded!
+                # 2) Instead of blindly nudging +4px horizontally (which smeared vertical ticks & dots
+                #    into ugly horizontal '털선' whiskers!), directional short strokes retrace cleanly
+                #    along their OWN tangent axis, while round dots execute a tight symmetric 2px
+                #    micro-loop (6.83px total travel, max 2px radius = crisp round dot, ZERO whisker!).
                 if (
                     not self._stop_event.is_set()
                     and not paused_mid_stroke
                     and (drag_travel_px < 5.0 or drag_steps < 2)
                 ):
-                    nudge = max(4, int(round(max(timing.min_drag_for_dot_px, 4.0))))
                     frame_ms_tick = 1000.0 / max(24, int(timing.target_fps))
                     apex_hold_ms = max(float(timing.drag_step_ms), frame_ms_tick + 5.0)
                     cx1 = cx0 + cw
                     cy1 = cy0 + ch
-                    for nx, ny in (
-                        (cur_x + nudge, cur_y),
-                        (cur_x - nudge, cur_y),
-                        (cur_x, cur_y + nudge),
-                        (cur_x, cur_y - nudge),
-                    ):
-                        if cx0 <= nx <= cx1 and cy0 <= ny <= cy1:
-                            if not self._is_pixel_in_safe_zone(nx, ny, cx0, cy0, cw, ch, zones):
-                                self._move_tracked(nx, ny)
-                                self.backend.sleep_ms(apex_hold_ms)
-                                drag_time_ms += apex_hold_ms
+                    dx_s = cur_x - start_x
+                    dy_s = cur_y - start_y
+                    stroke_span = math.hypot(dx_s, dy_s)
+                    did_anti_bridge = False
+
+                    if stroke_span >= 1.5:
+                        # Short directional tick (e.g. vertical lash or diagonal blush mark):
+                        # Retrace along its own tangent so its angle stays 100% crisp with zero horizontal smear!
+                        ux, uy = dx_s / stroke_span, dy_s / stroke_span
+                        need_one_way = max(3, min(4, int(math.ceil(max(5.5 - drag_travel_px, 4.0) * 0.5))))
+                        tx_step = int(round(ux * need_one_way))
+                        ty_step = int(round(uy * need_one_way))
+                        if tx_step == 0 and ty_step == 0:
+                            tx_step = need_one_way if abs(ux) >= abs(uy) else 0
+                            ty_step = 0 if abs(ux) >= abs(uy) else need_one_way
+                        for nx, ny in (
+                            (cur_x - tx_step, cur_y - ty_step),
+                            (cur_x + tx_step, cur_y + ty_step),
+                        ):
+                            if cx0 <= nx <= cx1 and cy0 <= ny <= cy1:
+                                if not self._is_pixel_in_safe_zone(nx, ny, cx0, cy0, cw, ch, zones):
+                                    self._move_tracked(nx, ny)
+                                    self.backend.sleep_ms(apex_hold_ms)
+                                    drag_time_ms += apex_hold_ms
+                                    if not self._stop_event.is_set():
+                                        self._move_tracked(cur_x, cur_y)
+                                        ret_ms = max(float(timing.drag_step_ms), 10.0)
+                                        self.backend.sleep_ms(ret_ms)
+                                        drag_time_ms += ret_ms
+                                    did_anti_bridge = True
+                                    break
+                    else:
+                        # Pure round dot (eye pupil, eye catchlight): symmetric 2px mini-triangle loop
+                        # -> 6.83px total travel (>= 5.0px anti-bridge) strictly within <= 2px radius!
+                        r_dot = 2
+                        for (ax, ay), (bx, by) in (
+                            ((cur_x + r_dot, cur_y), (cur_x, cur_y + r_dot)),
+                            ((cur_x - r_dot, cur_y), (cur_x, cur_y + r_dot)),
+                            ((cur_x + r_dot, cur_y), (cur_x, cur_y - r_dot)),
+                            ((cur_x - r_dot, cur_y), (cur_x, cur_y - r_dot)),
+                        ):
+                            if (
+                                cx0 <= ax <= cx1
+                                and cy0 <= ay <= cy1
+                                and cx0 <= bx <= cx1
+                                and cy0 <= by <= cy1
+                                and not self._is_pixel_in_safe_zone(ax, ay, cx0, cy0, cw, ch, zones)
+                                and not self._is_pixel_in_safe_zone(bx, by, cx0, cy0, cw, ch, zones)
+                            ):
+                                mid_ms = max(float(timing.drag_step_ms), frame_ms_tick * 0.6)
+                                self._move_tracked(ax, ay)
+                                self.backend.sleep_ms(mid_ms)
+                                drag_time_ms += mid_ms
+                                if not self._stop_event.is_set():
+                                    self._move_tracked(bx, by)
+                                    self.backend.sleep_ms(apex_hold_ms)
+                                    drag_time_ms += apex_hold_ms
                                 if not self._stop_event.is_set():
                                     self._move_tracked(cur_x, cur_y)
                                     ret_ms = max(float(timing.drag_step_ms), 10.0)
                                     self.backend.sleep_ms(ret_ms)
                                     drag_time_ms += ret_ms
+                                did_anti_bridge = True
                                 break
+
+                    if not did_anti_bridge:
+                        nudge = max(3, int(round(max(timing.min_drag_for_dot_px, 3.0))))
+                        for nx, ny in (
+                            (cur_x + nudge, cur_y),
+                            (cur_x - nudge, cur_y),
+                            (cur_x, cur_y + nudge),
+                            (cur_x, cur_y - nudge),
+                        ):
+                            if cx0 <= nx <= cx1 and cy0 <= ny <= cy1:
+                                if not self._is_pixel_in_safe_zone(nx, ny, cx0, cy0, cw, ch, zones):
+                                    self._move_tracked(nx, ny)
+                                    self.backend.sleep_ms(apex_hold_ms)
+                                    drag_time_ms += apex_hold_ms
+                                    if not self._stop_event.is_set():
+                                        self._move_tracked(cur_x, cur_y)
+                                        ret_ms = max(float(timing.drag_step_ms), 10.0)
+                                        self.backend.sleep_ms(ret_ms)
+                                        drag_time_ms += ret_ms
+                                    break
 
                 # Ensure active drag spans at least 1 full 60fps Roblox InputChanged frame (>= 20ms)
                 if not self._stop_event.is_set() and not paused_mid_stroke and drag_time_ms < 20.0:
@@ -2518,7 +2591,9 @@ class DrawingExecutor:
 
                         is_delicate = (
                             rtag_cur in ("sketch", "eye_left", "eye_right", "mouth_nose")
+                            or rtag_cur.endswith("_face")
                             or "lineart" in stroke.pass_name.lower()
+                            or "ink_primary" in stroke.pass_name.lower()
                             or "highlight" in stroke.pass_name.lower()
                         )
                         if use_human_pace:

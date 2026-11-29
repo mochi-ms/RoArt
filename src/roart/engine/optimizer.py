@@ -438,6 +438,8 @@ def _stage_rank_for_pass(pass_name: str, is_bucket: bool) -> int:
         return 0
     if "under_sketch" in low or low.startswith("05_"):
         return 5
+    if "ink_primary" in low or low.startswith("08_"):
+        return 8
     if "highlight" in low or "catchlight" in low:
         return 95
     if "lineart_soft" in low:
@@ -449,15 +451,33 @@ def _stage_rank_for_pass(pass_name: str, is_bucket: bool) -> int:
     return 20
 
 
+def _parse_char_tag(tag: str) -> tuple[int, str] | None:
+    """Parse `char_{idx}_outer` / `char_{idx}_face` / `char_{idx}` -> (char_idx, sub_part)."""
+    if not tag.startswith("char_"):
+        return None
+    parts = tag.split("_")
+    if len(parts) < 2:
+        return None
+    try:
+        idx = int(parts[1])
+    except ValueError:
+        return None
+    sub = parts[2] if len(parts) >= 3 else "outer"
+    return idx, sub
+
+
 def _artist_part_rank(region_tag: str, stage: int, is_fine_tier: bool) -> tuple[int, str]:
     """Return natural human-artist painting order rank for a semantic anatomical/spatial part.
 
     Guarantees:
-    - Base/mid fills: backdrop -> face/skin base -> hair mass -> clothes/body parts -> (any focal)
-    - Fine details:   backdrop -> hair strands -> clothes/props -> soft face shading ->
-                      Left Eye (complete!) -> Right Eye (complete!) -> Nose & Mouth (complete!)
-    - Lineart:        hair/head -> face -> left eye -> right eye -> mouth -> clothes/body -> bg
-    - Highlights:     left eye -> right eye -> mouth -> hair -> rest
+    - Primary Ink (stage 8): Character-by-character left-to-right (`char_0_outer -> char_0_face ->
+                             char_1_outer -> char_1_face -> ...`) or top-to-bottom (`part_0 -> part_1 -> part_2`)!
+    - Base/mid fills:        backdrop -> face/skin base -> hair mass -> clothes/body parts (OR `char_0 -> char_1 -> char_2`)
+    - Fine details:          backdrop -> hair strands -> clothes/props -> soft face shading ->
+                             Left Eye (complete!) -> Right Eye (complete!) -> Nose & Mouth (complete!)
+                             (OR `char_0_outer -> char_0_face -> char_1_outer -> char_1_face`)
+    - Lineart (stage 85):    char_0 -> char_1 -> ... OR hair/head -> face -> eyes -> mouth -> clothes -> bg
+    - Highlights (stage 95): char_0 -> char_1 -> ... OR left eye -> right eye -> mouth -> hair -> rest
     """
     tag = (region_tag or "").strip().lower()
     if not tag:
@@ -469,8 +489,22 @@ def _artist_part_rank(region_tag: str, stage: int, is_fine_tier: bool) -> tuple[
         except ValueError:
             return base
 
-    if stage == 5:
-        # Rough sketch flows naturally top-to-bottom: silhouette/hair -> face -> eyes -> body
+    char_info = _parse_char_tag(tag)
+    if char_info is not None:
+        c_idx, sub = char_info
+        sub_rank = 0 if sub == "outer" else 1
+        if stage in (5, 8, 75, 85):
+            # Finish each character's outer contour/ears/body -> inner eyes/mouth before moving right!
+            return (10 + c_idx * 4 + sub_rank, f"char_{c_idx}_{sub}")
+        if stage == 95:
+            return (10 + c_idx, f"char_{c_idx}")
+        # Stage 20 fills: color Character 0 -> Character 1 -> Character 2 cleanly in order!
+        if is_fine_tier:
+            return (10 + c_idx * 4 + sub_rank, f"char_{c_idx}_{sub}")
+        return (10 + c_idx, f"char_{c_idx}")
+
+    if stage in (5, 8):
+        # Rough sketch / primary ink flows naturally top-to-bottom: silhouette/hair -> face -> eyes -> body
         if tag == "hair":
             return (1, tag)
         if tag == "skin":
@@ -832,6 +866,9 @@ def batch_and_sort_strokes(
         stage, tier_idx, p_rank, p_tag = key
         g_strokes = groups[key]
         avg_diam = sum(st.brush_diameter_frac for st in g_strokes) / max(1, len(g_strokes))
+        # On primary ink (stage 8), finish each character completely (outer -> face) before moving to next char!
+        if stage == 8:
+            return (stage, p_rank, tier_idx, p_tag, -avg_diam, first_seen[key])
         return (stage, tier_idx, p_rank, p_tag, -avg_diam, first_seen[key])
 
     sorted_group_keys = sorted(groups.keys(), key=_group_sort_key)
@@ -886,7 +923,7 @@ def batch_and_sort_strokes(
             ordered_colors.append(chosen_c)
             ref_hsv = hsv_cache[chosen_c]
 
-        is_contour_stage = stage in (5, 75, 85)
+        is_contour_stage = stage in (5, 8, 75, 85)
         for c in ordered_colors:
             ordered_batch, cursor = _order_strokes_nearest_neighbor(
                 color_map[c],

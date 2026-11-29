@@ -627,3 +627,63 @@ def test_exact_brush_digit_verification_corrects_12_to_11() -> None:
     assert len(drag_end_ys) == 2
     assert drag_end_ys[1] > drag_end_ys[0], f"Expected downward nudge from 12->11, got {drag_end_ys}"
     assert executor._slider_y_bias_px > 0, "Expected positive learned Y bias after correcting 12 -> 11"
+
+
+def test_short_dots_and_vertical_ticks_have_zero_horizontal_whiskers() -> None:
+    """Short vertical ticks stay strictly vertical and round dots stay <=2px radius (zero horizontal '털선'!)."""
+    profile = default_podiums_profile()
+    profile.color_mode = "hex"
+    profile.verify_live_feedback = False
+    timing = TIMING_PRESETS["balanced"]
+    backend = RecordingMockBackend(width=1920, height=1080, realtime=False)
+    executor = DrawingExecutor(backend=backend)
+
+    # Stroke 0: Pure single-point round dot (e.g. eye pupil / catchlight)
+    # Stroke 1: Short 3px vertical tick (e.g. eyelash / vertical outline segment)
+    strokes = [
+        Stroke(points=[(0.45, 0.50)], color_rgb=(20, 20, 20), brush_diameter_frac=0.008),
+        Stroke(points=[(0.55, 0.50), (0.55, 0.504)], color_rgb=(20, 20, 20), brush_diameter_frac=0.008),
+    ]
+    plan = _make_plan(strokes)
+    res = executor.execute(plan, profile, timing, countdown_s=0.0)
+    assert res.state == "finished"
+
+    # Extract active-drag point sequences for the final 2 canvas strokes
+    pos = (0, 0)
+    in_down = False
+    drag_paths: list[list[tuple[int, int]]] = []
+    cur_path: list[tuple[int, int]] = []
+    for _, et, args in backend.events:
+        if et == "move_to":
+            pos = args
+            if in_down:
+                cur_path.append(pos)
+        elif et == "left_down":
+            in_down = True
+            cur_path = [pos]
+        elif et == "left_up" and in_down:
+            in_down = False
+            drag_paths.append(cur_path)
+
+    dot_path, vert_path = drag_paths[-2], drag_paths[-1]
+
+    # Pure round dot: >=5px anti-bridge travel & >=2 moves, strictly inside <=2px radius (zero 4px whisker!)
+    dot_travel = sum(
+        ((dot_path[i][0] - dot_path[i - 1][0]) ** 2 + (dot_path[i][1] - dot_path[i - 1][1]) ** 2) ** 0.5
+        for i in range(1, len(dot_path))
+    )
+    dot_max_dx = max(abs(p[0] - dot_path[0][0]) for p in dot_path)
+    dot_max_dy = max(abs(p[1] - dot_path[0][1]) for p in dot_path)
+    assert len(dot_path) - 1 >= 2
+    assert dot_travel >= 5.0
+    assert dot_max_dx <= 2 and dot_max_dy <= 2, f"Round dot smeared beyond 2px radius: dx={dot_max_dx}, dy={dot_max_dy}"
+
+    # Short vertical tick: >=5px anti-bridge travel & ZERO horizontal deviation (max_dx == 0)!
+    vert_travel = sum(
+        ((vert_path[i][0] - vert_path[i - 1][0]) ** 2 + (vert_path[i][1] - vert_path[i - 1][1]) ** 2) ** 0.5
+        for i in range(1, len(vert_path))
+    )
+    vert_max_dx = max(abs(p[0] - vert_path[0][0]) for p in vert_path)
+    assert len(vert_path) - 1 >= 2
+    assert vert_travel >= 5.0
+    assert vert_max_dx == 0, f"Vertical tick smeared horizontally by {vert_max_dx}px!"
