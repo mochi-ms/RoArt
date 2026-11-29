@@ -249,37 +249,51 @@ def _style_original(img_rgb: np.ndarray, config: StyleConfig) -> np.ndarray:
 
 
 def _style_anime(img_rgb: np.ndarray, config: StyleConfig) -> np.ndarray:
-    """Crisp anime/webtoon cel-shading: Kuwahara + bilateral pyramid + LAB cel bands + XDoG ink."""
+    """Crisp anime/webtoon cel-shading that preserves thin ink outlines and star-eye sparkles."""
     strength = float(np.clip(config.strength, 0.0, 1.0))
-    h, w = img_rgb.shape[:2]
 
-    # Pre-sharpen mildly so XDoG catches crisp micro-details (eyes, lashes, hair strands)
-    pre_sharp = _apply_unsharp_mask(img_rgb, max(0.15, config.sharpness))
+    # Pre-sharpen mildly so delicate anime micro-details (eyes, lashes, star pupils) stay crisp
+    pre_sharp = _apply_unsharp_mask(img_rgb, max(0.18, config.sharpness))
 
-    # Stage 1: Generalized soft Kuwahara blended with edge-preserving bilateral
-    # (gives crisp faceted anime shading without Kuwahara eroding thin bright eyes/highlights/text!)
-    kuw = kuwahara_filter(pre_sharp, radius=2, softness=8.0)
-    bil = cv2.bilateralFilter(pre_sharp, d=5, sigmaColor=30, sigmaSpace=6)
-    cel = cv2.addWeighted(kuw, 0.42, bil, 0.58, 0.0)
+    # Protect existing thin dark ink ridges & tiny bright eye/star catchlights BEFORE smoothing
+    # so real anime illustrations (e.g. star eyes, thin arm outlines) never melt into blobs!
+    pre_lab = cv2.cvtColor(pre_sharp.astype(np.float32) / 255.0, cv2.COLOR_RGB2Lab)
+    pre_L = pre_lab[:, :, 0]
+    k5 = np.ones((5, 5), dtype=np.uint8)
+    blackhat = cv2.morphologyEx(pre_L, cv2.MORPH_BLACKHAT, k5)
+    tophat = cv2.morphologyEx(pre_L, cv2.MORPH_TOPHAT, k5)
+    ink_protect = np.clip((blackhat - 13.0) / 22.0, 0.0, 1.0) * (pre_L < 58.0).astype(np.float32)
+    sparkle_protect = np.clip((tophat - 15.0) / 20.0, 0.0, 1.0) * (pre_L > 72.0).astype(np.float32)
+    detail_protect = np.clip(np.maximum(ink_protect, sparkle_protect), 0.0, 1.0)
 
-    # Stage 2: Full-resolution bilateral refinement for silky cel flats with razor micro-details
-    for _ in range(2 if strength < 0.7 else 3):
-        cel = cv2.bilateralFilter(cel, d=5, sigmaColor=26, sigmaSpace=5)
+    # Stage 1: Light edge-preserving bilateral + soft Kuwahara ONLY on smooth interiors
+    kuw = kuwahara_filter(pre_sharp, radius=2, softness=9.0)
+    bil = cv2.bilateralFilter(pre_sharp, d=5, sigmaColor=24, sigmaSpace=5)
+    cel = cv2.addWeighted(kuw, 0.30, bil, 0.70, 0.0)
+
+    # Stage 2: Single crisp bilateral pass for clean cel flats without eroding thin outlines
+    for _ in range(1 if strength < 0.75 else 2):
+        cel = cv2.bilateralFilter(cel, d=5, sigmaColor=22, sigmaSpace=4)
+
+    # Re-anchor protected crisp ink outlines & eye catchlights onto the cel surface
+    cel_f = cel.astype(np.float32) * (1.0 - detail_protect[:, :, None]) + pre_sharp.astype(np.float32) * detail_protect[:, :, None]
+    cel = np.clip(np.round(cel_f), 0, 255).astype(np.uint8)
 
     # Stage 3: Smooth LAB lightness cel-quantization (soft tanh tonal steps) + vibrant chroma
     lab = cv2.cvtColor(cel.astype(np.float32) / 255.0, cv2.COLOR_RGB2Lab)
     L = lab[:, :, 0]
-    num_bands = max(5, int(round(10.0 - 3.8 * strength)))
+    num_bands = max(6, int(round(11.0 - 3.6 * strength)))
     step = 100.0 / float(num_bands)
     scaled = L / step
     base_band = np.floor(scaled)
     frac = scaled - base_band
-    k_steep = 4.5 + 4.5 * strength
+    k_steep = 4.2 + 4.0 * strength
     smooth_frac = 0.5 * (1.0 + np.tanh(k_steep * (frac - 0.5)) / np.tanh(0.5 * k_steep))
     L_cel = np.clip((base_band + smooth_frac) * step, 0.0, 100.0)
-    lab[:, :, 0] = L * (1.0 - 0.72 * strength) + L_cel * (0.72 * strength)
+    cel_blend_l = (0.65 * strength) * (1.0 - detail_protect * 0.85)
+    lab[:, :, 0] = L * (1.0 - cel_blend_l) + L_cel * cel_blend_l
 
-    chroma_boost = 1.0 + 0.18 * strength
+    chroma_boost = 1.0 + 0.16 * strength
     lab[:, :, 1] = np.clip(lab[:, :, 1] * chroma_boost, -127.0, 127.0)
     lab[:, :, 2] = np.clip(lab[:, :, 2] * chroma_boost, -127.0, 127.0)
     cel_rgb = np.clip(cv2.cvtColor(lab, cv2.COLOR_Lab2RGB) * 255.0, 0.0, 255.0)
@@ -293,13 +307,13 @@ def _style_anime(img_rgb: np.ndarray, config: StyleConfig) -> np.ndarray:
     if line_w > 1e-3:
         xdog = compute_xdog_edges(
             pre_sharp,
-            sigma=0.60,
+            sigma=0.58,
             k=1.55,
-            p=17.5,
+            p=18.0,
             epsilon=0.40,
             phi=12.5,
             edge_only=0.92,
-            chroma_weight=0.16,
+            chroma_weight=0.18,
         )
         ink_strength = np.clip((1.0 - xdog) * line_w * (0.40 + 0.60 * strength) * 1.25, 0.0, 0.88)
         ink_color = np.array([26.0, 22.0, 36.0], dtype=np.float32).reshape(1, 1, 3)

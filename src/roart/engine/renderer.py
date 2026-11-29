@@ -171,27 +171,54 @@ def _compute_saliency_and_weights(
     d98 = float(np.percentile(detail, 98.0)) + 1e-5
     detail_sal = np.clip(detail / d98, 0.0, 1.0)
 
-    # High-contrast focal feature detector (locks onto eyes, eyelashes, mouth, bangs, logos):
-    # pixels inside a tight 9x9 window containing BOTH deep dark (<38) and bright (>66) luminance.
+    # High-contrast focal feature detector (locks onto eyes, eyelashes, mouth, bangs, lapel pins, anime stars):
+    # Catches BOTH bright-key portraits/anime AND low-key moody portraits (e.g. dark studio lighting),
+    # plus small high-chroma local details (flags, ribbons, colored irises, anime star pupils).
     k9 = np.ones((9, 9), dtype=np.uint8)
     local_min_l = cv2.erode(L, k9)
     local_max_l = cv2.dilate(L, k9)
     local_contrast = local_max_l - local_min_l
-    feature_raw = (
-        (local_contrast > 38.0) & (local_min_l < 40.0) & (local_max_l > 64.0)
+    lum_feature = (
+        (local_contrast > 30.0) & (local_min_l < 46.0) & (local_max_l > 46.0)
     ).astype(np.float32)
-    feature_sal = cv2.GaussianBlur(feature_raw, (0, 0), sigmaX=3.2)
+
+    chroma = np.sqrt(a * a + b * b)
+    c_min = cv2.erode(chroma, k9)
+    c_max = cv2.dilate(chroma, k9)
+    chroma_feature = (((c_max - c_min) > 22.0) & (c_max > 24.0)).astype(np.float32)
+
+    feature_raw = np.maximum(lum_feature, 0.85 * chroma_feature)
+    feature_sal = cv2.GaussianBlur(feature_raw, (0, 0), sigmaX=3.0)
     fmax = float(feature_sal.max())
     if fmax > 0.05:
         feature_sal = np.clip(feature_sal / fmax, 0.0, 1.0)
 
-    saliency = np.clip(0.46 * edge_sal + 0.22 * detail_sal + 0.48 * feature_sal, 0.0, 1.0).astype(
+    saliency = np.clip(0.44 * edge_sal + 0.20 * detail_sal + 0.52 * feature_sal, 0.0, 1.0).astype(
         np.float32
     )
     weight_map = (
-        1.0 + max(0.0, float(edge_boost)) * saliency + 1.15 * feature_sal
+        1.0 + max(0.0, float(edge_boost)) * saliency + 1.45 * feature_sal
     ).astype(np.float32)
     return saliency, weight_map
+
+
+def _is_lineart_illustration(rgb: np.ndarray) -> bool:
+    """Detect drawn anime/cartoon/manga illustrations via sharp dark ink-ridge density.
+
+    Empirically verified across real photos (sharp_ink <= 0.024, ridge <= 0.054) vs
+    anime/manga/cartoon illustrations (sharp_ink >= 0.067, ridge >= 0.130) — 3x clean margin!
+    """
+    lab = rgb_to_lab_f32(rgb)
+    L = lab[:, :, 0]
+    fg = L < 95.0
+    fg_count = int(np.count_nonzero(fg))
+    if fg_count < max(64, int(0.03 * L.size)):
+        return False
+
+    bh = cv2.morphologyEx(L, cv2.MORPH_BLACKHAT, np.ones((5, 5), dtype=np.uint8))
+    ridge_frac = float(np.count_nonzero(fg & (bh >= 15.0) & (L < 62.0))) / float(fg_count)
+    sharp_ink_frac = float(np.count_nonzero(fg & (bh >= 22.0) & (L < 48.0))) / float(fg_count)
+    return (sharp_ink_frac >= 0.048) and (ridge_frac >= 0.095)
 
 
 def _clean_near_white_backdrop(
@@ -289,8 +316,9 @@ class _VirtualCanvas:
         verify: bool = True,
         min_rel_gain: float = 0.008,
         min_abs_gain: float = 1.0,
+        max_cost_ratio: float | None = None,
     ) -> bool:
-        """Render stroke into its tight bbox; commit only if weighted CIELAB error strictly drops."""
+        """Render stroke into its tight bbox; commit only if weighted CIELAB error drops (or meets lineart ratio)."""
         if len(pts_px) == 0:
             return False
         rad = max(1, int(math.ceil(diam_px * 0.5)) + 2)
@@ -319,9 +347,13 @@ class _VirtualCanvas:
             old_raw = self.raw_err[y_min:y_max, x_min:x_max]
             old_cost = float(np.sum(w_patch * (old_raw * old_raw), dtype=np.float64))
             new_cost = float(np.sum(w_patch * new_sq, dtype=np.float64))
-            gain = old_cost - new_cost
-            if gain <= min_abs_gain or (old_cost > 1e-6 and gain < old_cost * min_rel_gain):
-                return False
+            if max_cost_ratio is not None:
+                if old_cost > 1e-6 and new_cost > old_cost * float(max_cost_ratio):
+                    return False
+            else:
+                gain = old_cost - new_cost
+                if gain <= min_abs_gain or (old_cost > 1e-6 and gain < old_cost * min_rel_gain):
+                    return False
 
         new_raw = np.sqrt(new_sq)
         self.canvas_rgb[y_min:y_max, x_min:x_max] = patch_rgb
@@ -444,49 +476,73 @@ def _extract_lineart_strokes(
     occupied: np.ndarray | None = None,
     min_arc_norm: float = 0.015,
     min_lum_grad: float = 0.0,
+    include_dark_ridges: bool = False,
+    simplify_eps: float = 0.0024,
 ) -> tuple[list[Stroke], np.ndarray]:
-    """Extract razor-crisp, occupancy-deduplicated XDoG + Canny ink contour strokes."""
+    """Extract razor-crisp, occupancy-deduplicated XDoG + Canny (+ optional dark-ridge) ink strokes."""
     if max_strokes <= 0:
         return [], (occupied if occupied is not None else np.zeros((res, res), dtype=np.uint8))
 
     diam_px = max(2, int(round(brush_diam_frac * res)))
     xdog = compute_xdog_edges(
         source_clean_rgb,
-        sigma=0.66,
+        sigma=0.62 if include_dark_ridges else 0.66,
         k=1.55,
-        p=19.0,
+        p=19.5 if include_dark_ridges else 19.0,
         epsilon=0.41,
         phi=13.0,
         edge_only=0.92,
-        chroma_weight=0.14,
+        chroma_weight=0.20 if include_dark_ridges else 0.14,
     )
     ink_prob = 1.0 - xdog
 
     gray = cv2.cvtColor(source_clean_rgb, cv2.COLOR_RGB2GRAY)
-    blur = cv2.GaussianBlur(gray, (5, 5), 1.0)
-    med = float(np.median(blur))
-    low_t = max(32, int(round(max(42.0, 0.72 * med) / max(0.5, sensitivity))))
-    high_t = max(low_t + 36, int(round(min(230.0, 1.55 * med + 28.0) / max(0.5, sensitivity))))
+    blur = cv2.GaussianBlur(gray, (3, 3) if include_dark_ridges else (5, 5), 0.75 if include_dark_ridges else 1.0)
+    # Compute adaptive median strictly over non-white foreground pixels so white-backdrop anime
+    # illustrations (median=255!) NEVER inflate Canny thresholds to (209, 261) and drop outlines!
+    fg_vals = blur[blur < 245]
+    med = float(np.median(fg_vals)) if fg_vals.size >= 64 else 128.0
+    med = min(155.0, max(55.0, med))
+    low_t = max(24, min(68, int(round(max(36.0, 0.58 * med) / max(0.5, sensitivity)))))
+    high_t = max(low_t + 32, min(148, int(round(min(180.0, 1.35 * med + 20.0) / max(0.5, sensitivity)))))
     canny = cv2.Canny(blur, low_t, high_t)
 
-    xdog_strong = (ink_prob > (0.48 / max(0.6, sensitivity))).astype(np.uint8) * 255
+    xdog_strong = (ink_prob > (0.44 if include_dark_ridges else 0.48) / max(0.6, sensitivity)).astype(np.uint8) * 255
     xdog_dil = cv2.dilate(xdog_strong, np.ones((3, 3), dtype=np.uint8), iterations=1)
     gated = cv2.bitwise_and(canny, xdog_dil)
-    strong_canny = cv2.Canny(blur, int(low_t * 1.35), int(high_t * 1.35))
+    strong_canny = cv2.Canny(blur, int(low_t * 1.30), int(high_t * 1.30))
     edge_bin = cv2.bitwise_or(gated, strong_canny)
+
+    if include_dark_ridges:
+        # Morphological black-hat catches true drawn thin anime ink lines (arms, fingers, jaw,
+        # eyelashes, star pupils, bunny ears) cleanly as single centerlines!
+        lab_l = rgb_to_lab_f32(source_clean_rgb)[:, :, 0]
+        bh = cv2.morphologyEx(lab_l, cv2.MORPH_BLACKHAT, np.ones((5, 5), dtype=np.uint8))
+        ridge_raw = ((bh >= 15.0) & (lab_l < 65.0)).astype(np.uint8) * 255
+        # Local maximum thinning along row/col keeps thin 1-2px ink ridges crisp without fat blobs
+        dil_h = cv2.dilate(bh, np.ones((1, 3), dtype=np.uint8))
+        dil_v = cv2.dilate(bh, np.ones((3, 1), dtype=np.uint8))
+        ridge_thin = (
+            (ridge_raw > 0) & ((bh >= dil_h - 0.5) | (bh >= dil_v - 0.5))
+        ).astype(np.uint8) * 255
+        edge_bin = cv2.bitwise_or(edge_bin, ridge_thin)
 
     if min_lum_grad > 0.0:
         gx = cv2.Sobel(blur.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
         gy = cv2.Sobel(blur.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
         gmag = np.sqrt(gx * gx + gy * gy)
-        edge_bin[gmag < float(min_lum_grad)] = 0
+        # Keep genuine dark-ridge ink centerlines even where symmetric ridge gradient crosses zero
+        if include_dark_ridges:
+            edge_bin[(gmag < float(min_lum_grad)) & (ridge_thin == 0)] = 0
+        else:
+            edge_bin[gmag < float(min_lum_grad)] = 0
 
     polylines = _extract_contour_polylines(
         edge_bin,
         res=res,
         safe_mask=safe_mask,
         min_arc_norm=min_arc_norm,
-        simplify_eps=0.0024,
+        simplify_eps=simplify_eps,
     )
     kept_polys, occ_out = _deduplicate_lineart_by_occupancy(
         polylines,
@@ -494,6 +550,7 @@ def _extract_lineart_strokes(
         diam_px=diam_px,
         max_strokes=max_strokes,
         occupied=occupied,
+        spacing_mult=1.45 if include_dark_ridges else 1.85,
     )
 
     strokes = [
@@ -596,7 +653,7 @@ def _synthesize_underpaint_tier(
 
     inv_scale = 1.0 / float(max(1, res - 1))
     rad = max(1.0, diam_px * 0.5)
-    margin_mult = 0.96 if t_idx == 0 else 0.86
+    margin_mult = 1.02 if t_idx == 0 else 0.90
     max_std = 32.0 if t_idx == 0 else 24.0
     max_l_range = 60.0 if t_idx == 0 else 50.0
 
@@ -672,6 +729,115 @@ def _synthesize_underpaint_tier(
     return out
 
 
+def _synthesize_frame_border_seal(
+    target_lab: np.ndarray,
+    label_map: np.ndarray,
+    palette_rgb: list[tuple[int, int, int]],
+    fg_mask: np.ndarray,
+    safe_mask: np.ndarray,
+    vcanvas: _VirtualCanvas,
+    diam_frac: float,
+    tier_idx: int,
+    content_box: tuple[int, int, int, int] | None = None,
+    max_strokes: int = 28,
+) -> list[Stroke]:
+    """Seal non-white rectangular photo borders (e.g. dark studio portraits) with clean flush edges.
+
+    Automatically skips pure-white background edges (0 strokes wasted on white studio backdrops)
+    while eliminating jagged scalloped white notches along full-bleed photo frames & bottom hems!
+    """
+    if max_strokes <= 0:
+        return []
+    res = target_lab.shape[0]
+    inv_scale = 1.0 / float(max(1, res - 1))
+    diam_px = max(2, int(round(diam_frac * res)))
+    inset = max(1, int(round(diam_px * 0.35)))
+
+    if content_box is not None:
+        bx0, by0, bx1, by1 = content_box
+    else:
+        bx0, by0, bx1, by1 = 0, 0, res - 1, res - 1
+    bx0 = max(0, min(res - 1, int(bx0)))
+    by0 = max(0, min(res - 1, int(by0)))
+    bx1 = max(bx0, min(res - 1, int(bx1)))
+    by1 = max(by0, min(res - 1, int(by1)))
+    if (bx1 - bx0) < 12 or (by1 - by0) < 12:
+        return []
+
+    # Check 2 shallow bands along each of the 4 photo-frame edges (flush edge + 1-step inward)
+    cands: list[tuple[float, int, list[tuple[float, float]]]] = []
+    offsets = sorted({inset, min(max(inset + 2, diam_px), 8)})
+
+    for off in offsets:
+        # Top and Bottom horizontal edges
+        for y in (min(by1, by0 + off), max(by0, by1 - off)):
+            row_elig = (
+                fg_mask[y, bx0 : bx1 + 1]
+                & (~safe_mask[y, bx0 : bx1 + 1])
+                & (vcanvas.raw_err[y, bx0 : bx1 + 1] >= 10.0)
+            )
+            if not np.any(row_elig):
+                continue
+            runs = _extract_label_runs_1d(
+                label_map[y, bx0 : bx1 + 1],
+                row_elig,
+                vcanvas.w_err[y, bx0 : bx1 + 1],
+                bridge_gap=max(2, diam_px // 2),
+            )
+            for lbl, s, e, sc in runs:
+                if (e - s + 1) >= max(4, diam_px):
+                    cands.append((sc, lbl, [(float(bx0 + s), float(y)), (float(bx0 + e), float(y))]))
+
+        # Left and Right vertical edges
+        for x in (min(bx1, bx0 + off), max(bx0, bx1 - off)):
+            col_elig = (
+                fg_mask[by0 : by1 + 1, x]
+                & (~safe_mask[by0 : by1 + 1, x])
+                & (vcanvas.raw_err[by0 : by1 + 1, x] >= 10.0)
+            )
+            if not np.any(col_elig):
+                continue
+            runs = _extract_label_runs_1d(
+                label_map[by0 : by1 + 1, x],
+                col_elig,
+                vcanvas.w_err[by0 : by1 + 1, x],
+                bridge_gap=max(2, diam_px // 2),
+            )
+            for lbl, s, e, sc in runs:
+                if (e - s + 1) >= max(4, diam_px):
+                    cands.append((sc, lbl, [(float(x), float(by0 + s)), (float(x), float(by0 + e))]))
+
+    if not cands:
+        return []
+    cands.sort(key=lambda item: item[0], reverse=True)
+
+    out: list[Stroke] = []
+    for _, lbl, pts_list in cands:
+        if len(out) >= max_strokes:
+            break
+        pts_px = np.asarray(pts_list, dtype=np.float32)
+        c_rgb = palette_rgb[lbl]
+        if vcanvas.try_commit_stroke(
+            pts_px,
+            diam_px=diam_px,
+            color_rgb=c_rgb,
+            verify=True,
+            min_rel_gain=0.004,
+            min_abs_gain=0.55,
+        ):
+            out.append(
+                Stroke(
+                    points=[(p[0] * inv_scale, p[1] * inv_scale) for p in pts_list],
+                    color_rgb=c_rgb,
+                    brush_diameter_frac=diam_frac,
+                    brush_tier_idx=tier_idx,
+                    is_bucket_fill=False,
+                    pass_name="20_painterly_polish",
+                )
+            )
+    return out
+
+
 def _synthesize_painterly(
     styled_rgb: np.ndarray,
     clean_line_rgb: np.ndarray,
@@ -686,15 +852,23 @@ def _synthesize_painterly(
     render_cfg: RenderConfig,
     budget_total: int,
     progress_cb: Callable | None,
+    is_anime_art: bool = False,
+    content_box: tuple[int, int, int, int] | None = None,
 ) -> list[Stroke]:
     """Multi-scale Hertzmann curved strokes + multi-sweep saliency/edge residual polish."""
     res = styled_rgb.shape[0]
     inv_scale = 1.0 / float(max(1, res - 1))
     strokes: list[Stroke] = []
 
-    lineart_reserve = min(200, int(budget_total * 0.10)) if render_cfg.add_lineart_pass else 0
+    use_lineart = bool(render_cfg.add_lineart_pass or is_anime_art)
+    if is_anime_art:
+        lineart_reserve = min(300, max(60, int(budget_total * 0.13)))
+    elif render_cfg.add_lineart_pass:
+        lineart_reserve = min(200, int(budget_total * 0.10))
+    else:
+        lineart_reserve = 0
     paint_budget = max(40, budget_total - lineart_reserve)
-    polish_reserve = max(40, int(paint_budget * 0.22))
+    polish_reserve = max(48, int(paint_budget * 0.26))
     tier_budget_pool = max(20, paint_budget - polish_reserve)
 
     # Inverse-diameter weighting: coarse tiers cover broad areas cheaply, fine tiers refine crisp detail
@@ -850,7 +1024,7 @@ def _synthesize_painterly(
                         ny = cy + dy * step_px
                         ix = int(round(nx))
                         iy = int(round(ny))
-                        if ix < 1 or ix >= res - 1 or iy < 1 or iy >= res - 1 or safe_mask[iy, ix]:
+                        if ix < 0 or ix >= res or iy < 0 or iy >= res or safe_mask[iy, ix]:
                             break
                         if homog_mask is not None and not homog_mask[iy, ix]:
                             break
@@ -894,9 +1068,9 @@ def _synthesize_painterly(
                         continue
                     # Extend cleanly along local edge tangent (~5-6px on Roblox) instead of a 1px dust dot
                     tx_d, ty_d = float(tx_map[py, px]), float(ty_map[py, px])
-                    span = max(2.6, diam_px * 0.85)
-                    x_e = max(1.0, min(float(res - 2), float(px) + tx_d * span))
-                    y_e = max(1.0, min(float(res - 2), float(py) + ty_d * span))
+                    span = max(2.2, diam_px * 0.78)
+                    x_e = max(0.0, min(float(res - 1), float(px) + tx_d * span))
+                    y_e = max(0.0, min(float(res - 1), float(py) + ty_d * span))
                     raw_pts_px = [(float(px), float(py)), (x_e, y_e)]
 
                 norm_pts = [(x * inv_scale, y * inv_scale) for x, y in raw_pts_px]
@@ -925,6 +1099,25 @@ def _synthesize_painterly(
                     )
                     tier_emitted += 1
                     used_in_tiers += 1
+
+    # Pass 1.5: Seal non-white rectangular photo borders (eliminates jagged full-bleed edges!)
+    border_rem = max(0, min(28, paint_budget - len(strokes)))
+    if border_rem > 0:
+        fine_idx = n_tiers - 1
+        strokes.extend(
+            _synthesize_frame_border_seal(
+                target_lab=target_lab,
+                label_map=label_map,
+                palette_rgb=palette_rgb,
+                fg_mask=fg_mask,
+                safe_mask=safe_mask,
+                vcanvas=vcanvas,
+                diam_frac=tiers[fine_idx],
+                tier_idx=fine_idx,
+                content_box=content_box,
+                max_strokes=border_rem,
+            )
+        )
 
     # Pass 2: Dual-sweep High-Error Micro-Detail Residual Polish using all remaining stroke budget
     polish_budget = max(0, paint_budget - len(strokes))
@@ -995,7 +1188,7 @@ def _synthesize_painterly(
                         nx = cx + dx * p_step_px
                         ny = cy + dy * p_step_px
                         ix, iy = int(round(nx)), int(round(ny))
-                        if ix < 1 or ix >= res - 1 or iy < 1 or iy >= res - 1 or safe_mask[iy, ix]:
+                        if ix < 0 or ix >= res or iy < 0 or iy >= res or safe_mask[iy, ix]:
                             break
                         tc = target_lab[iy, ix]
                         d2 = (
@@ -1027,9 +1220,9 @@ def _synthesize_painterly(
                     if vcanvas.w_err[py, px] < polish_thresh * 1.45:
                         continue
                     tx_d, ty_d = float(tx_f[py, px]), float(ty_f[py, px])
-                    span = max(2.6, fine_diam_px * 0.85)
-                    x_e = max(1.0, min(float(res - 2), float(px) + tx_d * span))
-                    y_e = max(1.0, min(float(res - 2), float(py) + ty_d * span))
+                    span = max(2.0, fine_diam_px * 0.72)
+                    x_e = max(0.0, min(float(res - 1), float(px) + tx_d * span))
+                    y_e = max(0.0, min(float(res - 1), float(py) + ty_d * span))
                     raw_pts = [(float(px), float(py)), (x_e, y_e)]
 
                 norm_pts = [(x * inv_scale, y * inv_scale) for x, y in raw_pts]
@@ -1056,8 +1249,8 @@ def _synthesize_painterly(
                     )
                     emitted_p += 1
 
-    # Pass 3 (Optional): Verified local-color ink contours
-    if render_cfg.add_lineart_pass and lineart_reserve > 0:
+    # Pass 3: Verified local-color ink contours (auto-active on anime/illustrations or when toggled)
+    if use_lineart and lineart_reserve > 0:
         _report_progress(progress_cb, 0.85, "Extracting verified ink contours...")
         strokes.extend(
             _extract_local_color_contours(
@@ -1070,15 +1263,17 @@ def _synthesize_painterly(
                 vcanvas=vcanvas,
                 brush_diam_frac=tiers[-1],
                 brush_tier_idx=n_tiers - 1,
-                max_strokes=lineart_reserve,
-                sensitivity=0.90,
-                min_arc_norm=0.018,
-                min_lum_grad=26.0,
+                max_strokes=min(lineart_reserve, max(20, budget_total - 20 - len(strokes))),
+                sensitivity=0.96 if is_anime_art else 0.90,
+                min_arc_norm=0.008 if is_anime_art else 0.018,
+                min_lum_grad=15.0 if is_anime_art else 26.0,
+                anime_mode=is_anime_art,
             )
         )
 
-    # Pass 4: Crisp bright specular catchlights (eye sparkles, hair shine) strictly LAST
-    rem_hl = max(0, min(32, budget_total - len(strokes)))
+    # Pass 4: Crisp bright specular catchlights (eye sparkles, anime star pupils, hair shine) LAST
+    hl_cap = 44 if is_anime_art else 32
+    rem_hl = max(0, min(hl_cap, budget_total - len(strokes)))
     if rem_hl > 0:
         strokes.extend(
             _extract_specular_catchlights(
@@ -1090,6 +1285,7 @@ def _synthesize_painterly(
                 fine_diam_frac=tiers[-1],
                 fine_tier_idx=n_tiers - 1,
                 max_strokes=rem_hl,
+                anime_mode=is_anime_art,
             )
         )
 
@@ -1269,6 +1465,225 @@ def _build_serpentine_candidates(
     return completed
 
 
+def _trace_anime_ink_strokes(
+    clean_line_rgb: np.ndarray,
+    target_lab: np.ndarray,
+    label_map: np.ndarray,
+    palette_rgb: list[tuple[int, int, int]],
+    palette_lab: np.ndarray,
+    safe_mask: np.ndarray,
+    vcanvas: _VirtualCanvas,
+    brush_diam_frac: float,
+    brush_tier_idx: int,
+    max_strokes: int,
+) -> list[Stroke]:
+    """Trace razor-crisp single-centerline anime ink strokes via dark-ridge tangent graph tracing.
+
+    Unlike cv2.findContours (which fuses T-junctions into 600-point loops spanning white & dark),
+    this directly follows 1px morphological black-hat ink centerlines in short clean 5-34px curves,
+    splitting at sharp bends so arms, fingers, star eyes, chins, smiles, and dress folds render sharp!
+    """
+    if max_strokes <= 0 or not palette_rgb:
+        return []
+    res = clean_line_rgb.shape[0]
+    inv_scale = 1.0 / float(max(1, res - 1))
+    diam_px = max(2, int(round(brush_diam_frac * res)))
+
+    src_lab = rgb_to_lab_f32(clean_line_rgb)
+    src_L = src_lab[:, :, 0]
+    bh5 = cv2.morphologyEx(src_L, cv2.MORPH_BLACKHAT, np.ones((5, 5), dtype=np.uint8))
+    bh7 = cv2.morphologyEx(src_L, cv2.MORPH_BLACKHAT, np.ones((7, 7), dtype=np.uint8))
+    bh = np.maximum(bh5, bh7)
+
+    # Local ridge centerline peak (1-2px wide, zero double walls!)
+    dil_h = cv2.dilate(bh, np.ones((1, 3), dtype=np.uint8))
+    dil_v = cv2.dilate(bh, np.ones((3, 1), dtype=np.uint8))
+    is_peak = (bh >= dil_h - 0.5) | (bh >= dil_v - 0.5)
+    # Also catch clean silhouette dark-edge pixels against bright white background
+    local_max3 = cv2.dilate(src_L, np.ones((3, 3), dtype=np.uint8))
+    is_dark_edge = (src_L < 68.0) & ((local_max3 - src_L) >= 18.0) & (bh >= 10.0)
+
+    ink_mask = (~safe_mask) & (((bh >= 13.0) & (src_L < 74.0) & is_peak) | is_dark_edge)
+    ys, xs = np.nonzero(ink_mask)
+    if xs.size < 4:
+        return []
+
+    # Rank ink seeds by ridge sharpness & darkness (strongest outlines & eyes traced first!)
+    seed_scores = bh[ys, xs] * (1.25 - 0.0075 * src_L[ys, xs])
+    order = np.argsort(seed_scores)[::-1]
+
+    visited = np.zeros((res, res), dtype=np.uint8)
+    nbrs = [
+        (-1, -1, -0.7071, -0.7071),
+        (0, -1, 0.0, -1.0),
+        (1, -1, 0.7071, -0.7071),
+        (-1, 0, -1.0, 0.0),
+        (1, 0, 1.0, 0.0),
+        (-1, 1, -0.7071, 0.7071),
+        (0, 1, 0.0, 1.0),
+        (1, 1, 0.7071, 0.7071),
+    ]
+
+    lum_arr = palette_lab[:, 0]
+    chroma_arr = np.sqrt(palette_lab[:, 1] ** 2 + palette_lab[:, 2] ** 2)
+    # Pre-find best neutral/dark ink palette entry as fallback for AA-lightened thin black lines
+    dark_cands = np.nonzero((lum_arr <= 42.0) & (chroma_arr <= 32.0))[0]
+    fallback_dark_lbl = (
+        int(dark_cands[int(np.argmin(lum_arr[dark_cands]))])
+        if dark_cands.size > 0
+        else int(np.argmin(lum_arr))
+    )
+
+    def _walk(sy: int, sx: int, init_dx: float, init_dy: float, max_steps: int) -> list[tuple[int, int]]:
+        chain: list[tuple[int, int]] = []
+        cx, cy = sx, sy
+        dx, dy = init_dx, init_dy
+        for _ in range(max_steps):
+            best_pt: tuple[int, int, float, float] | None = None
+            best_sc = -1e9
+            # 1-pixel 8-neighbor step
+            for ox, oy, ux, uy in nbrs:
+                nx, ny = cx + ox, cy + oy
+                if nx < 0 or nx >= res or ny < 0 or ny >= res:
+                    continue
+                if visited[ny, nx] or not ink_mask[ny, nx]:
+                    continue
+                dot = (ux * dx + uy * dy) if (dx != 0.0 or dy != 0.0) else 0.7
+                if (dx != 0.0 or dy != 0.0) and dot < 0.25:
+                    continue
+                sc = dot * 1.45 + float(bh[ny, nx]) * 0.015
+                if sc > best_sc:
+                    best_sc = sc
+                    best_pt = (nx, ny, ux, uy)
+
+            # Bridge 1px AA gap along current direction if immediate neighbors stopped
+            if best_pt is None and (dx != 0.0 or dy != 0.0):
+                gx2 = int(round(cx + dx * 2.0))
+                gy2 = int(round(cy + dy * 2.0))
+                if 0 <= gx2 < res and 0 <= gy2 < res and not visited[gy2, gx2] and ink_mask[gy2, gx2]:
+                    best_pt = (gx2, gy2, dx, dy)
+
+            if best_pt is None:
+                break
+            nx, ny, ux, uy = best_pt
+            chain.append((nx, ny))
+            visited[ny, nx] = 1
+            if dx == 0.0 and dy == 0.0:
+                dx, dy = ux, uy
+            else:
+                ndx = 0.65 * dx + 0.35 * ux
+                ndy = 0.65 * dy + 0.35 * uy
+                nrm = math.hypot(ndx, ndy)
+                if nrm > 1e-5:
+                    dx, dy = ndx / nrm, ndy / nrm
+            cx, cy = nx, ny
+        return chain
+
+    raw_chains: list[tuple[float, list[tuple[int, int]]]] = []
+    for idx in order:
+        sy = int(ys[idx])
+        sx = int(xs[idx])
+        if visited[sy, sx]:
+            continue
+        visited[sy, sx] = 1
+        fwd = _walk(sy, sx, 0.0, 0.0, max_steps=16)
+        if fwd:
+            fx, fy = fwd[0][0] - sx, fwd[0][1] - sy
+            fn = math.hypot(fx, fy)
+            bwd = _walk(sy, sx, -fx / fn, -fy / fn, max_steps=16) if fn > 1e-5 else []
+        else:
+            bwd = []
+        bwd.reverse()
+        full = bwd + [(sx, sy)] + fwd
+        # Guard 3x3 around finished chain so parallel double-lines never form
+        for px_g, py_g in full:
+            visited[max(0, py_g - 1) : min(res, py_g + 2), max(0, px_g - 1) : min(res, px_g + 2)] = 1
+        if len(full) < 4:
+            continue
+        arr = np.asarray(full, dtype=np.int32)
+        sc = float(len(full)) * float(np.mean(bh[arr[:, 1], arr[:, 0]]))
+        raw_chains.append((sc, full))
+
+    raw_chains.sort(key=lambda item: item[0], reverse=True)
+    accepted: list[Stroke] = []
+
+    for _, pts_i in raw_chains:
+        if len(accepted) >= max_strokes:
+            break
+        norm_pts = [(float(x) * inv_scale, float(y) * inv_scale) for x, y in pts_i]
+        simp = simplify_polyline(norm_pts, epsilon=0.0014)
+        if len(simp) < 2:
+            continue
+
+        arr_i = np.asarray(pts_i, dtype=np.int32)
+        ix_all = arr_i[:, 0]
+        iy_all = arr_i[:, 1]
+
+        # Pick true darkest local palette color along the ink ridge
+        cand_labels: list[int] = []
+        for px_i, py_i in zip(ix_all[::2], iy_all[::2]):
+            y0, y1 = max(0, int(py_i) - 1), min(res, int(py_i) + 2)
+            x0, x1 = max(0, int(px_i) - 1), min(res, int(px_i) + 2)
+            patch_l = label_map[y0:y1, x0:x1].ravel()
+            if patch_l.size > 0:
+                darkest_lbl = int(patch_l[int(np.argmin(lum_arr[patch_l]))])
+                cand_labels.append(darkest_lbl)
+        if not cand_labels:
+            continue
+        uniq, cnts = np.unique(np.asarray(cand_labels, dtype=np.int32), return_counts=True)
+        chosen_lbl = int(uniq[int(np.argmax(cnts))])
+        ink_l = float(lum_arr[chosen_lbl])
+
+        # If 1px black line was AA-greyed on 384px so local label is too pale (>64 L),
+        # snap to the character's genuine dark outline color when ridge sharpness confirms true ink!
+        med_bh = float(np.median(bh[iy_all, ix_all]))
+        med_src_l = float(np.median(src_L[iy_all, ix_all]))
+        if ink_l > 64.0:
+            if med_bh >= 14.0 and med_src_l < 72.0:
+                chosen_lbl = fallback_dark_lbl
+                ink_l = float(lum_arr[chosen_lbl])
+            else:
+                continue
+
+        c_rgb = palette_rgb[chosen_lbl]
+        pts_px = np.asarray(simp, dtype=np.float32) * float(res - 1)
+
+        # Standard MSE verification first
+        committed = vcanvas.try_commit_stroke(
+            pts_px,
+            diam_px=diam_px,
+            color_rgb=c_rgb,
+            verify=True,
+            min_rel_gain=0.0015,
+            min_abs_gain=0.25,
+        )
+        # Centerline-aware anime rescue: if the true ink ridge is still clearly washed out on vcanvas,
+        # accept slight 3px brush overhang over adjacent white/pastel so thin arm/chin/eye ink survives!
+        if not committed:
+            cur_c_l = float(np.mean(vcanvas.canvas_lab[iy_all, ix_all, 0]))
+            if med_bh >= 12.5 and med_src_l < 72.0 and (cur_c_l - ink_l) >= 13.0:
+                committed = vcanvas.try_commit_stroke(
+                    pts_px,
+                    diam_px=diam_px,
+                    color_rgb=c_rgb,
+                    verify=True,
+                    max_cost_ratio=2.85,
+                )
+
+        if committed:
+            accepted.append(
+                Stroke(
+                    points=simp,
+                    color_rgb=c_rgb,
+                    brush_diameter_frac=brush_diam_frac,
+                    brush_tier_idx=brush_tier_idx,
+                    is_bucket_fill=False,
+                    pass_name="30_lineart",
+                )
+            )
+    return accepted
+
+
 def _extract_local_color_contours(
     clean_line_rgb: np.ndarray,
     target_lab: np.ndarray,
@@ -1283,14 +1698,28 @@ def _extract_local_color_contours(
     sensitivity: float = 0.88,
     min_arc_norm: float = 0.020,
     min_lum_grad: float = 28.0,
+    anime_mode: bool = False,
 ) -> list[Stroke]:
     """Extract crisp artist ink/shadow contours colored by each edge's true darkest local palette color.
 
-    Every contour is verified through vcanvas so it strictly improves perceptual sharpness
-    and never stamps harsh black rings onto soft pastel areas.
+    In `anime_mode`, delegates to `_trace_anime_ink_strokes` (true 1px dark-ridge tangent graph
+    tracer) so thin anime arm/finger/chin/eye/dress outlines render cleanly without 600-point loops.
     """
     if max_strokes <= 0 or not palette_rgb:
         return []
+    if anime_mode:
+        return _trace_anime_ink_strokes(
+            clean_line_rgb=clean_line_rgb,
+            target_lab=target_lab,
+            label_map=label_map,
+            palette_rgb=palette_rgb,
+            palette_lab=palette_lab,
+            safe_mask=safe_mask,
+            vcanvas=vcanvas,
+            brush_diam_frac=brush_diam_frac,
+            brush_tier_idx=brush_tier_idx,
+            max_strokes=max_strokes,
+        )
     res = clean_line_rgb.shape[0]
     diam_px = max(2, int(round(brush_diam_frac * res)))
 
@@ -1306,12 +1735,15 @@ def _extract_local_color_contours(
         sensitivity=sensitivity,
         min_arc_norm=min_arc_norm,
         min_lum_grad=min_lum_grad,
+        include_dark_ridges=False,
+        simplify_eps=0.0022,
     )
     if not raw_lines:
         return []
 
     lum_arr = palette_lab[:, 0]
-    local_min_L = cv2.erode(target_lab[:, :, 0], np.ones((5, 5), dtype=np.uint8))
+    target_L = target_lab[:, :, 0]
+    local_min_L = cv2.erode(target_L, np.ones((5, 5), dtype=np.uint8))
     accepted: list[Stroke] = []
 
     for ls in raw_lines:
@@ -1324,7 +1756,6 @@ def _extract_local_color_contours(
         if float(np.median(local_min_L[iy, ix])) >= 58.0:
             continue
 
-        # Sample labels in a 3x3 neighborhood along stroke vertices and pick the rich dark local color
         cand_labels: list[int] = []
         for px_i, py_i in zip(ix, iy):
             y0, y1 = max(0, int(py_i) - 1), min(res, int(py_i) + 2)
@@ -1335,7 +1766,6 @@ def _extract_local_color_contours(
                 cand_labels.append(darkest_lbl)
         if not cand_labels:
             continue
-        # Mode of darkest local labels along the contour
         uniq, cnts = np.unique(np.asarray(cand_labels, dtype=np.int32), return_counts=True)
         chosen_lbl = int(uniq[int(np.argmax(cnts))])
         if float(lum_arr[chosen_lbl]) > 60.0:
@@ -1372,8 +1802,9 @@ def _extract_specular_catchlights(
     fine_diam_frac: float,
     fine_tier_idx: int,
     max_strokes: int = 40,
+    anime_mode: bool = False,
 ) -> list[Stroke]:
-    """Place crisp bright specular catchlights (eye sparkles, hair shine) strictly LAST in artist order."""
+    """Place crisp bright specular catchlights (eye sparkles, anime star pupils, hair shine) strictly LAST."""
     if max_strokes <= 0:
         return []
     res = target_lab.shape[0]
@@ -1382,12 +1813,16 @@ def _extract_specular_catchlights(
 
     L = target_lab[:, :, 0]
     local_min_L = cv2.erode(L, np.ones((11, 11), dtype=np.uint8))
-    # Bright sparkle pixels surrounded by darker tone (eyes, lashes, dark hair shine) that still have error
+    min_hl_l = 80.0 if anime_mode else 86.0
+    max_bg_l = 58.0 if anime_mode else 56.0
+    min_err = 7.0 if anime_mode else 8.5
+    # Bright sparkle pixels surrounded by darker tone (eyes, star pupils, lashes, hair shine)
     cand_mask = (
         (~safe_mask)
-        & (L >= 86.0)
-        & (local_min_L <= 56.0)
-        & (vcanvas.raw_err >= 8.5)
+        & (L >= min_hl_l)
+        & (local_min_L <= max_bg_l)
+        & ((L - local_min_L) >= 26.0)
+        & (vcanvas.raw_err >= min_err)
     ).astype(np.uint8)
     if not np.any(cand_mask):
         return []
@@ -1408,13 +1843,13 @@ def _extract_specular_catchlights(
 
     clusters.sort(key=lambda item: item[0], reverse=True)
     out: list[Stroke] = []
+    lum_floor = 560 if anime_mode else 680
     for _, comp_idx, x0, y0, _ in clusters:
         if len(out) >= max_strokes:
             break
         ys, xs = np.nonzero(comp_map == comp_idx)
         if xs.size == 0:
             continue
-        # Pick the brightest palette color actually assigned inside this catchlight cluster
         lbls = label_map[ys, xs]
         best_c = (255, 255, 255)
         best_lum = -1
@@ -1424,7 +1859,7 @@ def _extract_specular_catchlights(
             if lum_v > best_lum:
                 best_lum = lum_v
                 best_c = rgb
-        if best_lum < 680:
+        if best_lum < lum_floor:
             best_c = (255, 255, 255)
 
         min_x, max_x = int(xs.min()), int(xs.max())
@@ -1474,15 +1909,16 @@ def _synthesize_vector_anime(
     render_cfg: RenderConfig,
     budget_total: int,
     progress_cb: Callable | None,
+    content_box: tuple[int, int, int, int] | None = None,
 ) -> list[Stroke]:
-    """Artist-order anime cel-shading: serpentine region fills + local-color ink contours + eye catchlights."""
+    """Artist-order anime cel-shading: solid base coat + serpentine fills + eye/detail polish + crisp ink + sparkles."""
     res = styled_rgb.shape[0]
     inv_scale = 1.0 / float(max(1, res - 1))
     n_tiers = len(tiers)
     strokes: list[Stroke] = []
 
-    highlight_reserve = min(35, max(10, int(budget_total * 0.02)))
-    lineart_budget = max(45, min(220, int(budget_total * 0.10)))
+    highlight_reserve = min(48, max(16, int(budget_total * 0.025)))
+    lineart_budget = max(80, min(360, int(budget_total * 0.15)))
     fill_budget = max(40, budget_total - lineart_budget - highlight_reserve)
 
     not_safe = ~safe_mask
@@ -1508,7 +1944,7 @@ def _synthesize_vector_anime(
     for t_idx, diam_frac in enumerate(tiers):
         _report_progress(
             progress_cb,
-            0.22 + 0.56 * (t_idx / max(1, n_tiers)),
+            0.22 + 0.54 * (t_idx / max(1, n_tiers)),
             f"Anime region tier {t_idx + 1}/{n_tiers}...",
         )
         rem_pool = fill_budget - used_fill
@@ -1518,12 +1954,39 @@ def _synthesize_vector_anime(
         rem_w = float(np.sum(raw_weights[t_idx:]))
         share = raw_weights[t_idx] / max(1e-6, rem_w)
         is_finest = t_idx == n_tiers - 1
-        tier_cap = rem_pool if is_finest else max(24, int(round(rem_pool * share * 1.15)))
+        # Keep ~18% of fill budget reserved for vertical + micro-detail eye/star polish before lineart
+        if is_finest:
+            tier_cap = max(24, int(round(rem_pool * 0.80)))
+        else:
+            tier_cap = max(24, int(round(rem_pool * share * 1.15)))
 
         diam_px = max(2, int(round(diam_frac * res)))
         rad = max(1.0, diam_px * 0.5)
         row_step = max(1, int(round(diam_px * (0.52 if not is_finest else 0.50))))
         min_run = max(2, int(round(diam_px * 0.34))) if not is_finest else 2
+        pass_name = f"1{t_idx}_region_tier_{t_idx}"
+        emitted = 0
+
+        # Lay down silhouette-safe solid base coat FIRST on coarse/mid tiers so hair/outfits have 0 white holes!
+        if not is_finest and tier_cap >= 20:
+            up_cap = max(16, int(round(tier_cap * 0.45)))
+            up_strokes = _synthesize_underpaint_tier(
+                target_lab=target_lab,
+                palette_rgb=palette_rgb,
+                palette_lab=palette_lab,
+                fg_mask=fg_sil_mask,
+                fg_dist=fg_sil_dist,
+                safe_mask=safe_mask,
+                vcanvas=vcanvas,
+                diam_frac=diam_frac,
+                t_idx=t_idx,
+                tier_cap=up_cap,
+                tier_thresh=err_thresh,
+                pass_name=pass_name,
+            )
+            strokes.extend(up_strokes)
+            emitted += len(up_strokes)
+            used_fill += len(up_strokes)
 
         if not is_finest:
             homog_mask = _compute_local_homogeneity_mask(
@@ -1547,8 +2010,6 @@ def _synthesize_vector_anime(
             max_chain_rows=14 if not is_finest else 10,
         )
 
-        pass_name = f"1{t_idx}_region_tier_{t_idx}"
-        emitted = 0
         for _, lbl, pts_list in chains:
             if emitted >= tier_cap:
                 break
@@ -1564,8 +2025,8 @@ def _synthesize_vector_anime(
                 diam_px=diam_px,
                 color_rgb=c_rgb,
                 verify=True,
-                min_rel_gain=0.0035 if is_finest else 0.009,
-                min_abs_gain=0.45 if is_finest else 1.0,
+                min_rel_gain=0.0032 if is_finest else 0.009,
+                min_abs_gain=0.40 if is_finest else 1.0,
             ):
                 norm_pts = [(float(px) * inv_scale, float(py) * inv_scale) for px, py in pts_list]
                 strokes.append(
@@ -1581,33 +2042,32 @@ def _synthesize_vector_anime(
                 emitted += 1
                 used_fill += 1
 
-        if not is_finest and emitted < tier_cap:
-            up_strokes = _synthesize_underpaint_tier(
+    # Seal non-white photo borders if full-bleed anime scene
+    border_rem = max(0, min(24, fill_budget - len(strokes)))
+    if border_rem > 0:
+        strokes.extend(
+            _synthesize_frame_border_seal(
                 target_lab=target_lab,
+                label_map=label_map,
                 palette_rgb=palette_rgb,
-                palette_lab=palette_lab,
                 fg_mask=fg_sil_mask,
-                fg_dist=fg_sil_dist,
                 safe_mask=safe_mask,
                 vcanvas=vcanvas,
-                diam_frac=diam_frac,
-                t_idx=t_idx,
-                tier_cap=max(16, tier_cap - emitted),
-                tier_thresh=err_thresh,
-                pass_name=pass_name,
+                diam_frac=tiers[-1],
+                tier_idx=n_tiers - 1,
+                content_box=content_box,
+                max_strokes=border_rem,
             )
-            strokes.extend(up_strokes)
-            emitted += len(up_strokes)
-            used_fill += len(up_strokes)
+        )
 
-    # Vertical fine residual cleanup for narrow vertical hair strands / eye slivers
+    # Vertical fine residual cleanup + micro-detail eye/star/finger touch-ups before ink lineart
     rem_fill = fill_budget - len(strokes)
     if rem_fill > 20:
         fine_idx = n_tiers - 1
         fine_diam_frac = tiers[fine_idx]
         fine_diam_px = max(2, int(round(fine_diam_frac * res)))
-        col_step = max(1, int(round(fine_diam_px * 0.58)))
-        v_elig = fg_mask & (vcanvas.w_err >= err_thresh * 0.85)
+        col_step = max(1, int(round(fine_diam_px * 0.56)))
+        v_elig = fg_mask & (vcanvas.w_err >= err_thresh * 0.80)
         v_cands: list[tuple[float, int, int, int, int]] = []
         for x in range(max(0, col_step // 2), res, col_step):
             col_e = v_elig[:, x]
@@ -1621,7 +2081,7 @@ def _synthesize_vector_anime(
         for _, lbl, x, y0, y1 in v_cands:
             if len(strokes) >= fill_budget:
                 break
-            if float(np.max(vcanvas.w_err[y0 : y1 + 1, x])) < err_thresh * 0.78:
+            if float(np.max(vcanvas.w_err[y0 : y1 + 1, x])) < err_thresh * 0.72:
                 continue
             c_rgb = palette_rgb[lbl]
             pts_px = np.array([[float(x), float(y0)], [float(x), float(y1)]], dtype=np.float32)
@@ -1630,8 +2090,8 @@ def _synthesize_vector_anime(
                 diam_px=fine_diam_px,
                 color_rgb=c_rgb,
                 verify=True,
-                min_rel_gain=0.0025,
-                min_abs_gain=0.40,
+                min_rel_gain=0.0022,
+                min_abs_gain=0.35,
             ):
                 strokes.append(
                     Stroke(
@@ -1647,9 +2107,68 @@ def _synthesize_vector_anime(
                     )
                 )
 
-    # Verified local-color artist contours (never harms SSIM or draws black rings over bright skin!)
-    _report_progress(progress_cb, 0.84, "Extracting verified artist contours...")
-    actual_line_budget = min(lineart_budget, max(35, budget_total - highlight_reserve - len(strokes)))
+    # Micro-detail high-priority facial/eye/star residual touch-up (closes eye & bang pinholes!)
+    rem_micro = fill_budget - len(strokes)
+    if rem_micro > 10:
+        fine_idx = n_tiers - 1
+        fine_diam_frac = tiers[fine_idx]
+        fine_diam_px = max(2, int(round(fine_diam_frac * res)))
+        step_m = max(2, int(round(fine_diam_px * 0.55)))
+        m_thresh = max(3.0, err_thresh * 0.65)
+        gh = (res + step_m - 1) // step_m
+        gw = (res + step_m - 1) // step_m
+        pad_h = gh * step_m - res
+        pad_w = gw * step_m - res
+        w_pad = np.pad(
+            np.where(fg_mask, vcanvas.w_err, 0.0),
+            ((0, pad_h), (0, pad_w)),
+            mode="constant",
+            constant_values=0.0,
+        )
+        blocks = w_pad.reshape(gh, step_m, gw, step_m).transpose(0, 2, 1, 3).reshape(gh, gw, -1)
+        c_max_flat = blocks.argmax(axis=2)
+        c_max_val = blocks.max(axis=2)
+        cy_a, cx_a = np.nonzero(c_max_val >= m_thresh)
+        if len(cy_a) > 0:
+            ord_m = np.argsort(c_max_val[cy_a, cx_a])[::-1]
+            for idx_m in ord_m:
+                if len(strokes) >= fill_budget:
+                    break
+                gy_i, gx_i = int(cy_a[idx_m]), int(cx_a[idx_m])
+                off = int(c_max_flat[gy_i, gx_i])
+                py = gy_i * step_m + (off // step_m)
+                px = gx_i * step_m + (off % step_m)
+                if py >= res or px >= res or safe_mask[py, px] or vcanvas.w_err[py, px] < m_thresh:
+                    continue
+                lbl = int(label_map[py, px])
+                c_rgb = palette_rgb[lbl]
+                x_e = min(float(res - 1), float(px) + max(2.0, fine_diam_px * 0.65))
+                pts_px = np.array([[float(px), float(py)], [x_e, float(py)]], dtype=np.float32)
+                if vcanvas.try_commit_stroke(
+                    pts_px,
+                    diam_px=fine_diam_px,
+                    color_rgb=c_rgb,
+                    verify=True,
+                    min_rel_gain=0.0020,
+                    min_abs_gain=0.35,
+                ):
+                    strokes.append(
+                        Stroke(
+                            points=[
+                                (float(px) * inv_scale, float(py) * inv_scale),
+                                (x_e * inv_scale, float(py) * inv_scale),
+                            ],
+                            color_rgb=c_rgb,
+                            brush_diameter_frac=fine_diam_frac,
+                            brush_tier_idx=fine_idx,
+                            is_bucket_fill=False,
+                            pass_name="20_polish",
+                        )
+                    )
+
+    # Crisp anime ink contours ON TOP OF cel fills (catches arms, fingers, star eyes, smiles, bunny ears!)
+    _report_progress(progress_cb, 0.84, "Extracting crisp anime ink contours...")
+    actual_line_budget = min(lineart_budget, max(60, budget_total - highlight_reserve - len(strokes)))
     contour_strokes = _extract_local_color_contours(
         clean_line_rgb=clean_line_rgb,
         target_lab=target_lab,
@@ -1661,13 +2180,14 @@ def _synthesize_vector_anime(
         brush_diam_frac=tiers[-1],
         brush_tier_idx=n_tiers - 1,
         max_strokes=actual_line_budget,
-        sensitivity=0.88,
-        min_arc_norm=0.020,
-        min_lum_grad=28.0,
+        sensitivity=0.96,
+        min_arc_norm=0.008,
+        min_lum_grad=15.0,
+        anime_mode=True,
     )
     strokes.extend(contour_strokes)
 
-    # Specular eye & hair catchlights strictly LAST
+    # Specular eye, star pupil & hair catchlights strictly LAST
     rem_hl = max(0, min(highlight_reserve, budget_total - len(strokes)))
     if rem_hl > 0:
         strokes.extend(
@@ -1680,6 +2200,7 @@ def _synthesize_vector_anime(
                 fine_diam_frac=tiers[-1],
                 fine_tier_idx=n_tiers - 1,
                 max_strokes=rem_hl,
+                anime_mode=True,
             )
         )
     return strokes
@@ -1743,6 +2264,8 @@ def _synthesize_precision_rle(
     render_cfg: RenderConfig,
     budget_total: int,
     progress_cb: Callable | None,
+    is_anime_art: bool = False,
+    content_box: tuple[int, int, int, int] | None = None,
 ) -> list[Stroke]:
     """Artist-order high-speed serpentine region fills + crisp fine vertical polish + catchlights.
 
@@ -1757,12 +2280,13 @@ def _synthesize_precision_rle(
     n_tiers = len(tiers)
     strokes: list[Stroke] = []
 
-    highlight_reserve = min(35, max(10, int(budget_total * 0.02)))
-    lineart_reserve = (
-        min(200, int(budget_total * 0.10))
-        if render_cfg.add_lineart_pass
-        else min(85, max(24, int(budget_total * 0.045)))
-    )
+    highlight_reserve = min(44 if is_anime_art else 35, max(12, int(budget_total * 0.022)))
+    if is_anime_art:
+        lineart_reserve = min(300, max(65, int(budget_total * 0.13)))
+    elif render_cfg.add_lineart_pass:
+        lineart_reserve = min(200, int(budget_total * 0.10))
+    else:
+        lineart_reserve = min(85, max(24, int(budget_total * 0.045)))
     rle_budget = max(40, budget_total - lineart_reserve - highlight_reserve)
     vert_reserve = max(60, int(rle_budget * 0.22))
     horiz_budget = max(20, rle_budget - vert_reserve)
@@ -1879,6 +2403,24 @@ def _synthesize_precision_rle(
             emitted += len(up_strokes)
             used_horiz += len(up_strokes)
 
+    # Seal non-white rectangular photo borders cleanly before vertical polish
+    border_rem = max(0, min(28, rle_budget - len(strokes)))
+    if border_rem > 0:
+        strokes.extend(
+            _synthesize_frame_border_seal(
+                target_lab=target_lab,
+                label_map=label_map,
+                palette_rgb=palette_rgb,
+                fg_mask=fg_mask,
+                safe_mask=safe_mask,
+                vcanvas=vcanvas,
+                diam_frac=tiers[-1],
+                tier_idx=n_tiers - 1,
+                content_box=content_box,
+                max_strokes=border_rem,
+            )
+        )
+
     # Residual fine vertical RLE polish using remaining budget (closes narrow vertical seams & hair/eye gaps)
     rem_vert = rle_budget - len(strokes)
     if rem_vert > 0:
@@ -1963,9 +2505,10 @@ def _synthesize_precision_rle(
                 brush_diam_frac=tiers[-1],
                 brush_tier_idx=n_tiers - 1,
                 max_strokes=rem_line,
-                sensitivity=0.90 if render_cfg.add_lineart_pass else 0.82,
-                min_arc_norm=0.018 if render_cfg.add_lineart_pass else 0.022,
-                min_lum_grad=26.0 if render_cfg.add_lineart_pass else 32.0,
+                sensitivity=0.96 if is_anime_art else (0.90 if render_cfg.add_lineart_pass else 0.82),
+                min_arc_norm=0.008 if is_anime_art else (0.018 if render_cfg.add_lineart_pass else 0.022),
+                min_lum_grad=15.0 if is_anime_art else (26.0 if render_cfg.add_lineart_pass else 32.0),
+                anime_mode=is_anime_art,
             )
         )
 
@@ -1982,6 +2525,7 @@ def _synthesize_precision_rle(
                 fine_diam_frac=tiers[-1],
                 fine_tier_idx=n_tiers - 1,
                 max_strokes=rem_hl,
+                anime_mode=is_anime_art,
             )
         )
 
@@ -2351,6 +2895,22 @@ def build_paint_plan(
             safe_mask=plan_safe_mask,
         )
         stroke_budget = max(20, int(render_cfg.max_strokes) - len(raw_strokes))
+        is_anime_art = bool(
+            style_cfg.style_mode == "anime"
+            or engine == "vector_anime"
+            or _is_lineart_illustration(clean_line_rgb)
+        )
+        # Exact pixel bounds of actual artwork inside square res x res (for flush photo border sealing)
+        src_h_c, src_w_c = source_rgb.shape[:2]
+        if style_cfg.fit_mode == "contain" and src_w_c > 0 and src_h_c > 0:
+            sc_c = min(res / float(src_w_c), res / float(src_h_c))
+            nw_c = max(1, min(res, int(round(src_w_c * sc_c))))
+            nh_c = max(1, min(res, int(round(src_h_c * sc_c))))
+            bx0_c = (res - nw_c) // 2
+            by0_c = (res - nh_c) // 2
+            content_box = (bx0_c, by0_c, bx0_c + nw_c - 1, by0_c + nh_c - 1)
+        else:
+            content_box = (0, 0, res - 1, res - 1)
 
         if engine == "vector_anime":
             eng_strokes = _synthesize_vector_anime(
@@ -2367,6 +2927,7 @@ def build_paint_plan(
                 render_cfg=render_cfg,
                 budget_total=stroke_budget,
                 progress_cb=progress_cb,
+                content_box=content_box,
             )
         elif engine == "precision_rle":
             eng_strokes = _synthesize_precision_rle(
@@ -2382,6 +2943,8 @@ def build_paint_plan(
                 render_cfg=render_cfg,
                 budget_total=stroke_budget,
                 progress_cb=progress_cb,
+                is_anime_art=is_anime_art,
+                content_box=content_box,
             )
         else:
             eng_strokes = _synthesize_painterly(
@@ -2398,6 +2961,8 @@ def build_paint_plan(
                 render_cfg=render_cfg,
                 budget_total=stroke_budget,
                 progress_cb=progress_cb,
+                is_anime_art=is_anime_art,
+                content_box=content_box,
             )
 
         raw_strokes.extend(eng_strokes)

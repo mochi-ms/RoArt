@@ -1785,7 +1785,7 @@ class MainWindow(QMainWindow):
         if rec is None:
             return None
         try:
-            return rec.stop(timeout_s=4.0)
+            return rec.stop(timeout_s=8.0)
         except Exception:
             return None
 
@@ -1943,6 +1943,17 @@ class MainWindow(QMainWindow):
             style_cfg=self._style_cfg,
             source_shape=src_shape,
         )
+        # Park cursor briefly in the dark strip above the whiteboard so Podiums hides its brush ring
+        try:
+            sx, sy, sw, sh = scr_rect
+            cx0, cy0, cx1, _ = prof.canvas_rect.to_pixel_rect(sw, sh, sx, sy)
+            park_x = int(round((cx0 + cx1) * 0.5))
+            park_y = max(sy + 36, cy0 - max(24, int(round(sh * 0.025))))
+            inp = Win32InputBackend()
+            inp.move_to(park_x, park_y)
+            inp.sleep_ms(65.0)
+        except Exception:
+            pass
         crop_rgb = capture_screen_rgb(bbox)
         if crop_rgb is None or crop_rgb.size == 0:
             return None

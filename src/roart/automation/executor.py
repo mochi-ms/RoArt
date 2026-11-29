@@ -408,6 +408,148 @@ class DrawingExecutor:
         med = np.median(pixels, axis=0)
         return (int(round(float(med[0]))), int(round(float(med[1]))), int(round(float(med[2]))))
 
+    def _is_tool_button_selected(
+        self,
+        btn_pt: Any,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+    ) -> bool | None:
+        """Check if a Podiums right-dock tool button (pencil/bucket) shows active bright-white highlight."""
+        if self._screen_sampler is None:
+            return None
+        bx, by = btn_pt.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        # 12x22 patch avoids colliding with 10x10 swatch samplers while staying well inside the ~50px tool tile
+        bbox = (bx - 6, by - 11, bx + 6, by + 11)
+        try:
+            crop = self._screen_sampler(bbox)
+        except Exception:
+            return None
+        if crop is None or crop.ndim < 3 or crop.size < 12:
+            return None
+        rgb = np.asarray(crop[:, :, :3], dtype=np.float32)
+        mean_l = float(rgb.mean())
+        mean_sat = float((rgb.max(axis=2) - rgb.min(axis=2)).mean())
+        if mean_l >= 172.0 and mean_sat <= 45.0:
+            return True
+        if mean_l <= 115.0:
+            return False
+        return None
+
+    def _exit_canvas_to_dark_margin(
+        self,
+        target_x: int,
+        target_y: int,
+        profile: WhiteboardProfile,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+    ) -> None:
+        """Guarantee canvas.MouseLeave fires in dark non-canvas space BEFORE clicking any right-side UI.
+
+        Eliminates two Roblox Podiums bugs caught on live 60fps video:
+        1) Slider -> Hex straight glide crossing whiteboard mid-canvas and stamping stray dots.
+        2) Canvas -> Hex 2-step jump landing Step 1 on canvas and Step 2 straight onto Hex without
+           ever touching the dark gap, leaving Podiums' isHoveringCanvas=True so clicking Hex ALSO
+           stamped a giant brush dot on the canvas at Step 1!
+        """
+        if self._button_down or (
+            isinstance(self.backend, Win32InputBackend) and self.backend.is_left_down_os()
+        ):
+            self._release_up(34.0, confirm_extra_up=True)
+        if self._stop_event.is_set():
+            return
+
+        cx0, cy0, cx1, cy1 = profile.canvas_rect.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
+        cw = max(1, cx1 - cx0)
+        outside_left_x = max(scr_x + 4, cx0 - max(18, int(round(scr_w * 0.012))))
+        outside_right_x = min(scr_x + scr_w - 4, cx1 + max(16, int(round(scr_w * 0.008))))
+        outside_top_y = max(scr_y + 42, cy0 - max(24, int(round(scr_h * 0.025))))
+        safe_ty = max(scr_y + 8, min(scr_y + scr_h - 8, int(target_y)))
+
+        last = self._last_cmd_pos
+        if last is None:
+            # Cold entry: park briefly in right dark gap so approach to right-side UI never crosses canvas
+            if target_x >= cx0 + int(cw * 0.5):
+                self._move_tracked(outside_right_x, safe_ty)
+                self.backend.sleep_ms(18.0)
+            return
+
+        lx, ly = last
+        # Case A: Coming from left side (e.g., Brush Slider) -> route strictly ABOVE whiteboard!
+        if lx < cx0 + int(cw * 0.14) and target_x >= cx0 + int(cw * 0.5):
+            self._move_tracked(outside_left_x, outside_top_y)
+            self.backend.sleep_ms(14.0)
+            if self._stop_event.is_set():
+                return
+            self._move_tracked(outside_right_x, outside_top_y)
+            self.backend.sleep_ms(14.0)
+            if self._stop_event.is_set():
+                return
+            self._move_tracked(outside_right_x, safe_ty)
+            self.backend.sleep_ms(22.0)
+            if not self._stop_event.is_set():
+                self._move_tracked(min(scr_x + scr_w - 2, outside_right_x + 1), safe_ty)
+                self.backend.sleep_ms(12.0)
+            return
+
+        # Case B: Coming from inside (or within 8px of) whiteboard -> direct 1-hop exit into dark gap!
+        if (cx0 - 8 <= lx <= cx1 + 8) and (cy0 - 8 <= ly <= cy1 + 8):
+            gap_y = max(cy0, min(cy1, safe_ty))
+            self._move_tracked(outside_right_x, gap_y)
+            self.backend.sleep_ms(26.0)
+            if not self._stop_event.is_set():
+                # Second distinct pen-UP event strictly inside dark gap guarantees Roblox fires MouseLeave
+                self._move_tracked(min(scr_x + scr_w - 2, outside_right_x + 1), gap_y)
+                self.backend.sleep_ms(14.0)
+
+    def _click_tool_dock_button(
+        self,
+        btn_pt: Any,
+        profile: WhiteboardProfile,
+        timing: TimingProfile,
+        scr_x: int,
+        scr_y: int,
+        scr_w: int,
+        scr_h: int,
+        down_dwell_ms: float,
+        release_ms: float,
+    ) -> None:
+        """Click Podiums right Tool Dock (Pencil/Bucket) via direct 1-hop entry from right dark gap."""
+        bx, by = btn_pt.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        cx0, cy0, cx1, cy1 = profile.canvas_rect.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
+        outside_right_x = min(scr_x + scr_w - 4, cx1 + max(16, int(round(scr_w * 0.008))))
+
+        self._exit_canvas_to_dark_margin(bx, by, profile, scr_x, scr_y, scr_w, scr_h)
+        if self._stop_event.is_set():
+            return
+
+        # Direct 1-hop jump from right dark margin straight onto button center (skips narrow white strip!)
+        self._glide_pen_up(
+            bx,
+            by,
+            steps=1,
+            step_ms=0.0,
+            settle_ms=max(timing.move_settle_ms, 40.0),
+            hover_wiggle=True,
+            wiggle_axis="y",
+            wiggle_px=1,
+        )
+        if self._stop_event.is_set():
+            return
+        self._press_down()
+        try:
+            self.backend.sleep_ms(max(down_dwell_ms, 28.0))
+        finally:
+            self._release_up(max(timing.brush_change_ms, release_ms, 150.0), confirm_extra_up=True)
+
+        # Direct 1-hop exit back into right dark gap (never touches narrow right canvas strip!)
+        if not self._stop_event.is_set():
+            self._move_tracked(outside_right_x, by)
+            self.backend.sleep_ms(24.0)
+
     # ------------------------------------------------------------------
     # UI control actions (Tool, Brush Slider, Color)
     # ------------------------------------------------------------------
@@ -464,18 +606,32 @@ class DrawingExecutor:
         whiteboard so the cursor never drags across canvas pixels into or out of the slider.
         """
         if outside_left_x is not None:
-            # If coming from the right side of the canvas, route around above the canvas first
+            # Route strictly OUTSIDE whiteboard (above top margin if coming from right) so
+            # canvas.MouseLeave fires in dark non-canvas space BEFORE entering the slider pill!
             if self._last_cmd_pos is not None and self._last_cmd_pos[0] > cx + 20 and outside_top_y is not None:
-                self._glide_pen_up(self._last_cmd_pos[0], outside_top_y, steps=2, step_ms=10.0, settle_ms=12.0)
-                self._glide_pen_up(outside_left_x, outside_top_y, steps=3, step_ms=10.0, settle_ms=12.0)
-            self._glide_pen_up(outside_left_x, sy, steps=2, step_ms=10.0, settle_ms=16.0)
+                self._move_tracked(self._last_cmd_pos[0], outside_top_y)
+                self.backend.sleep_ms(16.0)
+                if self._stop_event.is_set():
+                    return
+                self._move_tracked(outside_left_x, outside_top_y)
+                self.backend.sleep_ms(16.0)
+                if self._stop_event.is_set():
+                    return
+            self._move_tracked(outside_left_x, sy)
+            self.backend.sleep_ms(24.0)
+            if not self._stop_event.is_set():
+                # Second pen-UP event strictly in left dark margin guarantees Roblox fires MouseLeave
+                self._move_tracked(max(0, outside_left_x - 1), sy)
+                self.backend.sleep_ms(12.0)
 
+        # Direct 1-hop jump from dark left margin straight into slider pill centerline `cx`!
+        # NEVER uses steps>=2 (which stepped into the 7px white canvas strip between wb_left & slider!).
         self._glide_pen_up(
             cx,
             sy,
-            steps=2,
-            step_ms=10.0,
-            settle_ms=max(timing.move_settle_ms, 30.0),
+            steps=1,
+            step_ms=0.0,
+            settle_ms=max(timing.move_settle_ms, 45.0),
             hover_wiggle=True,
             wiggle_axis="y",
             wiggle_px=1,
@@ -485,9 +641,9 @@ class DrawingExecutor:
 
         self._press_down()
         try:
-            self.backend.sleep_ms(max(hold_ms, 32.0))
+            self.backend.sleep_ms(max(hold_ms, 34.0))
             dist = abs(ty - sy)
-            steps = max(5, int(math.ceil(dist / 3.0)))
+            steps = max(6, int(math.ceil(dist / 3.0)))
             for s in range(1, steps + 1):
                 if self._stop_event.is_set():
                     break
@@ -500,10 +656,11 @@ class DrawingExecutor:
             # Stay motionless inside slider + double-confirm LeftUp so Roblox ends slider drag
             self._release_up(max(timing.brush_change_ms, release_ms, 145.0), confirm_extra_up=True)
 
-        # Exit horizontally LEFT off the white canvas (never crossing canvas pixels!)
+        # Direct 1-hop exit horizontally LEFT off the white canvas (skips 7px white margin!)
         if not self._stop_event.is_set():
             exit_x = outside_left_x if outside_left_x is not None else max(0, cx - 32)
-            self._glide_pen_up(exit_x, ty, steps=2, step_ms=10.0, settle_ms=26.0)
+            self._move_tracked(exit_x, ty)
+            self.backend.sleep_ms(26.0)
 
     def _adjust_brush_slider(
         self,
@@ -542,20 +699,25 @@ class DrawingExecutor:
         verify_tol = 0.026 if target_t < 0.25 else 0.050
 
         # Pre-check live slider fill: skip touching the slider if already on target!
+        pre_t: float | None = None
         if profile.verify_live_feedback and self._screen_sampler is not None:
             pre_t = self._read_slider_fill_ratio(profile, scr_x, scr_y, scr_w, scr_h)
             if pre_t is not None and abs(pre_t - target_t) <= pre_tol:
                 return (cx, ty)
 
-        if last_slider_xy is not None:
-            sy = max(y_lo, min(y_hi, last_slider_xy[1]))
+        if pre_t is not None:
+            # Start right on the actual live white-fill edge so Podiums grabs the bar immediately!
+            sy = max(y_lo + 4, min(y_hi - 4, int(round(bot_y + pre_t * (top_y - bot_y)))))
+        elif last_slider_xy is not None:
+            sy = max(y_lo + 4, min(y_hi - 4, last_slider_xy[1]))
         else:
             sy = int(round((y_lo + y_hi) * 0.5))
 
-        # Podiums brush slider requires a drag (stationary click does not update value)
-        if abs(ty - sy) < 10:
+        # Podiums brush slider requires a clear vertical drag (>= 28px prevents near-midpoint no-ops!)
+        min_span = min(28, max(14, (y_hi - y_lo) // 5))
+        if abs(ty - sy) < min_span:
             mid_y = int(round((y_lo + y_hi) * 0.5))
-            sy = max(y_lo, min(y_hi, ty + (14 if ty <= mid_y else -14)))
+            sy = max(y_lo + 4, min(y_hi - 4, ty + (min_span if ty <= mid_y else -min_span)))
 
         self._drag_slider_vertical(
             cx=cx,
@@ -591,9 +753,9 @@ class DrawingExecutor:
                     err_px = (actual_t - target_t) * (bot_y - top_y)
                     corr_ty = max(y_lo - 2, min(y_hi + 3, int(round(ty + 0.65 * err_px))))
 
-                if abs(corr_ty - y_actual) < 10:
+                if abs(corr_ty - y_actual) < min_span:
                     mid_y = int(round((y_lo + y_hi) * 0.5))
-                    y_actual = max(y_lo, min(y_hi, corr_ty + (14 if corr_ty <= mid_y else -14)))
+                    y_actual = max(y_lo + 4, min(y_hi - 4, corr_ty + (min_span if corr_ty <= mid_y else -min_span)))
 
                 self._drag_slider_vertical(
                     cx=cx,
@@ -813,31 +975,33 @@ class DrawingExecutor:
         fast_mode: bool = False,
     ) -> None:
         """True tight double-click at exact (x, y) with zero mouse movement between click 1 and 2."""
+        # Caller has already exited canvas into the right dark gap; jump directly (steps=1) onto
+        # the TextBox so ZERO intermediate points ever touch whiteboard pixels!
         self._glide_pen_up(
             x,
             y,
-            steps=2 if fast_mode else 3,
-            step_ms=8.0 if fast_mode else 10.0,
-            settle_ms=max(move_settle_ms, 20.0 if fast_mode else 28.0),
+            steps=1,
+            step_ms=0.0,
+            settle_ms=max(move_settle_ms, 28.0),
             hover_wiggle=True,
             wiggle_axis="x",
             wiggle_px=1,
         )
         if self._stop_event.is_set():
             return
-        h = max(18.0 if fast_mode else 20.0, hold_ms)
+        h = max(20.0, hold_ms)
         self._press_down()
         try:
             self.backend.sleep_ms(h)
         finally:
-            self._release_up(36.0 if fast_mode else 45.0, confirm_extra_up=False)
+            self._release_up(40.0 if fast_mode else 45.0, confirm_extra_up=False)
         if self._stop_event.is_set():
             return
         self._press_down()
         try:
             self.backend.sleep_ms(h)
         finally:
-            self._release_up(max(after_up_ms, 56.0 if fast_mode else 85.0), confirm_extra_up=True)
+            self._release_up(max(after_up_ms, 68.0 if fast_mode else 85.0), confirm_extra_up=True)
 
     def _drag_select_box(
         self,
@@ -854,8 +1018,8 @@ class DrawingExecutor:
         self._glide_pen_up(
             rx,
             y,
-            steps=3,
-            step_ms=10.0,
+            steps=1,
+            step_ms=0.0,
             settle_ms=max(move_settle_ms, 28.0),
             hover_wiggle=True,
             wiggle_axis="x",
@@ -1093,6 +1257,17 @@ class DrawingExecutor:
         release_ms: float,
     ) -> None:
         use_hex = (profile.color_mode == "hex") and (not getattr(self, "_session_force_hsv", False))
+        # Always exit canvas into the dark non-canvas gap first so canvas.MouseLeave fires
+        # 100% cleanly before clicking Hex or HSV (eliminates stray mid-canvas dots completely!).
+        if use_hex:
+            tx_ui, ty_ui = profile.hex_input.to_pixels(scr_w, scr_h, scr_x, scr_y)
+        else:
+            vx0, vy0, vx1, vy1 = profile.value_bar.to_pixel_rect(scr_w, scr_h, scr_x, scr_y)
+            tx_ui, ty_ui = int(round((vx0 + vx1) * 0.5)), int(round((vy0 + vy1) * 0.5))
+        self._exit_canvas_to_dark_margin(tx_ui, ty_ui, profile, scr_x, scr_y, scr_w, scr_h)
+        if self._stop_event.is_set():
+            return
+
         if use_hex:
             # 1. ALWAYS start with TRUE tight double-click + Ctrl+A + Backspace/Del + Ctrl+V + Enter
             prefer_hash = (
@@ -1112,7 +1287,7 @@ class DrawingExecutor:
                 down_dwell_ms=down_dwell_ms,
                 release_ms=release_ms,
                 include_hash=prefer_hash,
-                focus_wait_ms=56.0,
+                focus_wait_ms=68.0,
                 use_unicode_typing=False,
                 select_mode="drag_select" if prefer_drag else "double_click",
                 fast_clear=True,
@@ -1121,7 +1296,7 @@ class DrawingExecutor:
             # 2. Strict multi-frame swatch verification:
             #    Retry 1: double-click with toggled '#' format (#RRGGBB <-> RRGGBB)
             #    Retry 2: right-to-left drag-select across #xxxxxx + paste
-            #    Fallback: per-color HSV (only locks session to HSV after 3 consecutive failed colors!)
+            #    Fallback: per-color HSV (only locks session to HSV after 2 consecutive failed colors!)
             if profile.verify_live_feedback and self._screen_sampler is not None and not self._stop_event.is_set():
                 actual = self._poll_color_swatch_rgb(
                     profile,
@@ -1130,11 +1305,11 @@ class DrawingExecutor:
                     scr_w,
                     scr_h,
                     target_rgb=color_rgb,
-                    tol=30.0,
+                    tol=16.0,
                     max_polls=3,
                     poll_interval_ms=30.0,
                 )
-                matched = actual is not None and self._swatch_matches(actual, color_rgb, tol=30.0)
+                matched = actual is not None and self._swatch_matches(actual, color_rgb, tol=16.0)
 
                 if not matched and not self._stop_event.is_set():
                     alt_hash = not prefer_hash
@@ -1160,11 +1335,11 @@ class DrawingExecutor:
                         scr_w,
                         scr_h,
                         target_rgb=color_rgb,
-                        tol=32.0,
+                        tol=20.0,
                         max_polls=2,
                         poll_interval_ms=30.0,
                     )
-                    matched = actual is not None and self._swatch_matches(actual, color_rgb, tol=32.0)
+                    matched = actual is not None and self._swatch_matches(actual, color_rgb, tol=20.0)
                     if matched:
                         if not alt_hash:
                             self._session_hex_no_hash = True
@@ -1195,11 +1370,11 @@ class DrawingExecutor:
                         scr_w,
                         scr_h,
                         target_rgb=color_rgb,
-                        tol=34.0,
+                        tol=24.0,
                         max_polls=2,
                         poll_interval_ms=30.0,
                     )
-                    matched = actual is not None and self._swatch_matches(actual, color_rgb, tol=34.0)
+                    matched = actual is not None and self._swatch_matches(actual, color_rgb, tol=24.0)
                     if matched:
                         self._session_hex_drag_select = True
 
@@ -1635,6 +1810,19 @@ class DrawingExecutor:
                         after_up_ms=120.0,
                     )
 
+                # Live visual check: if user left Bucket or Eraser selected on Podiums Tool Dock,
+                # force an automatic clean click on Pencil before Stroke 0!
+                if (
+                    current_tool == "pencil"
+                    and profile.verify_live_feedback
+                    and self._screen_sampler is not None
+                ):
+                    pencil_active = self._is_tool_button_selected(
+                        profile.pencil_btn, scr_x, scr_y, scr_w, scr_h
+                    )
+                    if pencil_active is False:
+                        current_tool = None
+
                 self._emit(
                     on_progress,
                     ExecutionProgress(
@@ -1792,20 +1980,42 @@ class DrawingExecutor:
                             ),
                         )
 
-                    # 1. Tool switch
+                    # 1. Tool switch (via right dark-margin 1-hop entry + live active verification)
                     desired_tool: Literal["pencil", "bucket"] = (
                         "bucket" if stroke.is_bucket_fill else "pencil"
                     )
                     if current_tool != desired_tool:
                         btn = profile.bucket_btn if desired_tool == "bucket" else profile.pencil_btn
-                        bx, by = btn.to_pixels(scr_w, scr_h, scr_x, scr_y)
-                        self._safe_click(
-                            bx,
-                            by,
-                            move_settle_ms=timing.move_settle_ms,
-                            hold_ms=max(down_dwell_ms, 26.0),
-                            after_up_ms=max(timing.brush_change_ms, release_ms, 150.0),
+                        self._click_tool_dock_button(
+                            btn_pt=btn,
+                            profile=profile,
+                            timing=timing,
+                            scr_x=scr_x,
+                            scr_y=scr_y,
+                            scr_w=scr_w,
+                            scr_h=scr_h,
+                            down_dwell_ms=down_dwell_ms,
+                            release_ms=release_ms,
                         )
+                        if (
+                            profile.verify_live_feedback
+                            and self._screen_sampler is not None
+                            and not self._stop_event.is_set()
+                        ):
+                            selected = self._is_tool_button_selected(btn, scr_x, scr_y, scr_w, scr_h)
+                            if selected is False:
+                                # Single clean retry if first click woke Roblox focus without toggling tool
+                                self._click_tool_dock_button(
+                                    btn_pt=btn,
+                                    profile=profile,
+                                    timing=timing,
+                                    scr_x=scr_x,
+                                    scr_y=scr_y,
+                                    scr_w=scr_w,
+                                    scr_h=scr_h,
+                                    down_dwell_ms=max(down_dwell_ms, 30.0),
+                                    release_ms=release_ms,
+                                )
                         current_tool = desired_tool
                         if self._stop_event.is_set():
                             return self._emit(

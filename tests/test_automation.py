@@ -119,7 +119,10 @@ def test_closed_loop_brush_and_color_auto_retry() -> None:
             if swatch_calls["n"] <= 2:
                 return np.full((h, w, 3), (3, 3, 3), dtype=np.uint8)  # stuck black -> triggers retry!
             return np.full((h, w, 3), (225, 55, 65), dtype=np.uint8)  # recovered red!
-        if x0 > 900:
+        if 950 <= x0 <= 1040 and y0 < 560:
+            # Right Tool Dock pencil button crop (12x22): already active bright white!
+            return np.full((h, w, 3), (246, 246, 246), dtype=np.uint8)
+        if x0 > 1150:
             # Right-side Value bar red-knob crop: put vivid red knob near top (y=12)
             knob_calls["n"] += 1
             crop = np.full((h, w, 3), (20, 20, 20), dtype=np.uint8)
@@ -305,3 +308,96 @@ def test_short_dots_enforce_min_drag_and_hover_wiggle_anti_bridge() -> None:
         assert pre_m >= 2, f"Expected >=2 pen-UP hover-wiggle moves before down, got {pre_m}"
         assert drag_m >= 2, f"Expected >=2 active drag moves, got {drag_m}"
         assert travel >= 5.0, f"Expected >=5px active drag travel to reset Podiums lastPos, got {travel:.1f}px"
+
+
+def test_pencil_auto_activated_when_bucket_left_selected() -> None:
+    """If user left Bucket/Eraser active on Podiums, executor must detect dark pencil icon and click it."""
+    profile = default_podiums_profile()
+    profile.color_mode = "hex"
+    profile.verify_live_feedback = True
+    timing = TIMING_PRESETS["balanced"]
+    backend = RecordingMockBackend(width=2560, height=1440, realtime=False)
+    px_btn, py_btn = profile.pencil_btn.to_pixels(2560, 1440, 0, 0)
+
+    pencil_reads = {"n": 0}
+
+    def fake_sampler(bbox: tuple[int, int, int, int]) -> np.ndarray:
+        x0, y0, x1, y1 = bbox
+        w, h = max(1, x1 - x0), max(1, y1 - y0)
+        cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+        if abs(cx - px_btn) <= 20 and abs(cy - py_btn) <= 20:
+            pencil_reads["n"] += 1
+            # First read: dark inactive (Bucket was left on!); after click: bright white active!
+            val = 30 if pencil_reads["n"] == 1 else 248
+            return np.full((h, w, 3), (val, val, val), dtype=np.uint8)
+        if h <= 20:
+            return np.full((h, w, 3), (45, 95, 210), dtype=np.uint8)
+        strip = np.full((h, w, 3), (20, 20, 20), dtype=np.uint8)
+        strip[int(h * 0.5) :, :, :] = 248
+        return strip
+
+    executor = DrawingExecutor(backend=backend, screen_sampler=fake_sampler)
+    plan = _make_plan([
+        Stroke(points=[(0.35, 0.45), (0.65, 0.45)], color_rgb=(45, 95, 210), brush_diameter_frac=0.0423)
+    ])
+    res = executor.execute(plan, profile, timing, countdown_s=0.0)
+    assert res.state == "finished"
+    assert pencil_reads["n"] >= 2
+
+    # Confirm an actual click landed right on pencil_btn!
+    pos = (0, 0)
+    clicked_pencil = False
+    for _, et, args in backend.events:
+        if et == "move_to":
+            pos = args
+        elif et == "left_down" and abs(pos[0] - px_btn) <= 4 and abs(pos[1] - py_btn) <= 4:
+            clicked_pencil = True
+    assert clicked_pencil, "Expected executor to click pencil_btn when Bucket/Eraser was left active!"
+
+
+def test_zero_canvas_crossing_and_zero_left_margin_smear_on_slider_and_hex() -> None:
+    """Verify slider skips 7px left white margin, slider->Hex routes above canvas, and canvas->Hex exits to dark gap."""
+    profile = default_podiums_profile()
+    profile.color_mode = "hex"
+    profile.verify_live_feedback = False
+    timing = TIMING_PRESETS["balanced"]
+    scr_w, scr_h = 2560, 1440
+    backend = RecordingMockBackend(width=scr_w, height=scr_h, realtime=False)
+    executor = DrawingExecutor(backend=backend)
+
+    strokes = [
+        Stroke(points=[(0.30, 0.45), (0.50, 0.45)], color_rgb=(25, 10, 8), brush_diameter_frac=0.0423, brush_tier_idx=0),
+        Stroke(points=[(0.40, 0.65), (0.65, 0.65)], color_rgb=(60, 25, 18), brush_diameter_frac=0.0423, brush_tier_idx=0),
+        Stroke(points=[(0.45, 0.55), (0.55, 0.55)], color_rgb=(210, 160, 120), brush_diameter_frac=0.0170, brush_tier_idx=1),
+        Stroke(points=[(0.48, 0.52), (0.52, 0.52)], color_rgb=(20, 20, 24), brush_diameter_frac=0.0056, brush_tier_idx=2),
+    ]
+    res = executor.execute(_make_plan(strokes), profile, timing, countdown_s=0.0)
+    assert res.state == "finished"
+
+    cx0, cy0, cx1, cy1 = profile.canvas_rect.to_pixel_rect(scr_w, scr_h, 0, 0)
+    sl_x, _ = profile.slider_top.to_pixels(scr_w, scr_h, 0, 0)
+    hx, hy = profile.hex_input.to_pixels(scr_w, scr_h, 0, 0)
+
+    # 1) ZERO move_to events may EVER land in the narrow left white margin between cx0 and slider pill (sl_x - 16)!
+    left_gap_hits = [
+        args for _, et, args in backend.events
+        if et == "move_to" and (cx0 <= args[0] <= sl_x - 16) and (cy0 <= args[1] <= cy1)
+    ]
+    assert left_gap_hits == [], f"Slider entry/exit stepped into 7px left white canvas margin: {left_gap_hits}"
+
+    # 2) Before EVERY Hex click (left_down at hx, hy), the previous >=2 moves must be strictly outside canvas_rect!
+    pos = (0, 0)
+    recent_moves: list[tuple[int, int]] = []
+    hex_clicks_checked = 0
+    for _, et, args in backend.events:
+        if et == "move_to":
+            pos = args
+            recent_moves.append(args)
+        elif et == "left_down" and abs(pos[0] - hx) <= 4 and abs(pos[1] - hy) <= 4:
+            hex_clicks_checked += 1
+            # Inspect the last 4 moves before clicking Hex (gap exit + 1px gap confirm + jump + wiggle)
+            assert len(recent_moves) >= 4
+            for mx, my in recent_moves[-4:]:
+                in_canvas = (cx0 <= mx <= cx1) and (cy0 <= my <= cy1)
+                assert not in_canvas, f"Move {(mx, my)} landed inside whiteboard right before Hex click!"
+    assert hex_clicks_checked >= 8  # 4 color switches x 2 double-click downs

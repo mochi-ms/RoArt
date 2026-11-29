@@ -115,18 +115,18 @@ def quantize_image_lab(
         strat_idx = np.floor(np.arange(n_strat, dtype=np.float64) * stride).astype(np.int64)
         strat_idx = np.clip(strat_idx, 0, n_pixels - 1)
 
-        # 2) Saliency + chroma + extreme-luminance weighted sample (eyes, lips, highlights)
+        # 2) Saliency + chroma + extreme-luminance weighted sample (eyes, lips, lapel pins, anime accents)
         L = flat_lab[:, 0]
         chroma = np.sqrt(flat_lab[:, 1] * flat_lab[:, 1] + flat_lab[:, 2] * flat_lab[:, 2])
-        chroma_norm = np.clip(chroma * (1.0 / 95.0), 0.0, 1.2)
-        extreme_lum = np.where((L < 16.0) | (L > 88.0), 0.85, 0.0).astype(np.float32)
+        chroma_norm = np.clip(chroma * (1.0 / 85.0), 0.0, 1.4)
+        extreme_lum = np.where((L < 16.0) | (L > 88.0), 0.90, 0.0).astype(np.float32)
 
         if saliency_map is not None:
             sal = np.asarray(saliency_map, dtype=np.float32)
             if sal.shape[:2] != (h, w):
                 sal = cv2.resize(sal, (w, h), interpolation=cv2.INTER_AREA)
             sal_flat = np.clip(sal.reshape(n_pixels), 0.0, 1.0)
-            weights = (0.22 + 1.45 * sal_flat) * (1.0 + 0.85 * chroma_norm + extreme_lum)
+            weights = (0.20 + 1.65 * sal_flat) * (1.0 + 1.55 * chroma_norm + extreme_lum)
         else:
             # Estimate fast local gradient saliency directly from LAB L channel
             gx = cv2.Sobel(lab_img[:, :, 0], cv2.CV_32F, 1, 0, ksize=3)
@@ -134,7 +134,7 @@ def quantize_image_lab(
             gmag = np.sqrt(gx * gx + gy * gy)
             gmax = float(np.percentile(gmag, 98.0)) + 1e-5
             sal_flat = np.clip(gmag.reshape(n_pixels) / gmax, 0.0, 1.0)
-            weights = (0.25 + 1.30 * sal_flat) * (1.0 + 0.85 * chroma_norm + extreme_lum)
+            weights = (0.22 + 1.45 * sal_flat) * (1.0 + 1.55 * chroma_norm + extreme_lum)
 
         w_sum = float(np.sum(weights, dtype=np.float64))
         if w_sum <= 1e-9:
@@ -143,16 +143,23 @@ def quantize_image_lab(
             probs = (weights.astype(np.float64)) / w_sum
             sal_idx = rng.choice(n_pixels, size=n_sal, replace=False, p=probs)
 
-        # 3) Color-diversity bin sample: ensure rare vivid color clusters aren't drowned out
+        # 3) Color-diversity bin sample: give vivid/rare accent bins (badges, star eyes, ribbons)
+        #    enough k-means mass (up to 5x per vivid bin) so small colorful details never vanish!
         l_bin = np.clip((L * (10.0 / 100.0)).astype(np.int32), 0, 9)
         a_bin = np.clip(((flat_lab[:, 1] + 128.0) * (10.0 / 256.0)).astype(np.int32), 0, 9)
         b_bin = np.clip(((flat_lab[:, 2] + 128.0) * (10.0 / 256.0)).astype(np.int32), 0, 9)
         bin_id = l_bin * 100 + a_bin * 10 + b_bin
         _, first_occ = np.unique(bin_id, return_index=True)
-        if len(first_occ) > n_div:
-            div_idx = rng.choice(first_occ, size=n_div, replace=False)
+        vivid_mask = chroma[first_occ] >= 24.0
+        vivid_occ = first_occ[vivid_mask]
+        if len(vivid_occ) > 0:
+            div_pool = np.concatenate([first_occ, np.repeat(vivid_occ, 4)])
         else:
-            div_idx = first_occ
+            div_pool = first_occ
+        if len(div_pool) > n_div:
+            div_idx = rng.choice(div_pool, size=n_div, replace=False)
+        else:
+            div_idx = div_pool
 
         sample_idx = np.concatenate([strat_idx, sal_idx, div_idx])
         samples = np.ascontiguousarray(flat_lab[sample_idx], dtype=np.float32)

@@ -456,11 +456,12 @@ def _rgb_dist_perceptual(a: tuple[int, int, int], b: tuple[int, int, int]) -> fl
 
 def _consolidate_rare_near_colors(
     color_map: dict[tuple[int, int, int], list[Stroke]],
-    max_perceptual_dist: float = 16.5,
+    max_perceptual_dist: float = 18.5,
 ) -> dict[tuple[int, int, int], list[Stroke]]:
-    """Snap 1-2 tiny outlier strokes into an already-active near-identical color in the same tier.
+    """Snap 1-3 tiny muted outlier strokes into an already-active near-identical color in the same tier.
 
-    Eliminates 20-35% of redundant ~1-second color switches with visually imperceptible (<0.05 dB) shift.
+    Protects vivid high-chroma accent colors (lapel pins, ribbons, star eyes, lips) with a strict
+    tight merge threshold while eliminating 20-35% of redundant muted color switches!
     """
     if len(color_map) <= 6:
         return color_map
@@ -468,11 +469,11 @@ def _consolidate_rare_near_colors(
     rich_colors: list[tuple[int, int, int]] = []
     rare_colors: list[tuple[int, int, int]] = []
     for c, st_list in color_map.items():
-        if len(st_list) >= 3:
+        if len(st_list) >= 4:
             rich_colors.append(c)
         else:
             total_arc = sum(_polyline_length(s.points) for s in st_list)
-            if total_arc <= 0.045:
+            if total_arc <= 0.065:
                 rare_colors.append(c)
             else:
                 rich_colors.append(c)
@@ -482,8 +483,11 @@ def _consolidate_rare_near_colors(
 
     merged: dict[tuple[int, int, int], list[Stroke]] = {c: list(color_map[c]) for c in rich_colors}
     for rc in rare_colors:
+        _, sat, val = colorsys.rgb_to_hsv(rc[0] / 255.0, rc[1] / 255.0, rc[2] / 255.0)
+        # Protect vivid small-area accent colors (pins, cyan ribbons, lips, anime stars) from merging away!
+        eff_limit = (max_perceptual_dist * 0.42) if (sat > 0.34 and val > 0.22) else max_perceptual_dist
         best_target: tuple[int, int, int] | None = None
-        best_d = max_perceptual_dist
+        best_d = eff_limit
         for tc in rich_colors:
             d = _rgb_dist_perceptual(rc, tc)
             if d < best_d:
@@ -644,9 +648,9 @@ def batch_and_sort_strokes(strokes: list[Stroke]) -> list[Stroke]:
         for s in g_strokes:
             color_map.setdefault(s.color_rgb, []).append(s)
 
-        # Consolidate rare near-duplicate colors inside fill stages (never touch lineart/highlights)
+        # Consolidate rare near-duplicate muted colors inside fill stages (protecting vivid accents)
         if stage < 70:
-            color_map = _consolidate_rare_near_colors(color_map, max_perceptual_dist=16.5)
+            color_map = _consolidate_rare_near_colors(color_map, max_perceptual_dist=18.5)
 
         remaining_colors = list(color_map.keys())
         hsv_cache: dict[tuple[int, int, int], tuple[float, float, float]] = {

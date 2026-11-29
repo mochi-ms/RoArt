@@ -238,3 +238,53 @@ def test_clean_near_white_backdrop_preserves_interior_shirts_and_landscapes() ->
     land = _make_rich_test_image(200)
     cleaned_land = _clean_near_white_backdrop(land)
     assert np.array_equal(land, cleaned_land)
+
+
+def test_anime_illustration_auto_detect_and_crisp_ink_lineart() -> None:
+    """Verify white-background anime illustrations are auto-detected and get crisp traced ink outlines."""
+    from roart.engine.renderer import _is_lineart_illustration
+
+    # Build a synthetic white-background anime character with thin 2px dark outlines, pastel arms & star eyes
+    anime = np.full((384, 384, 3), 255, dtype=np.uint8)
+    # Pastel skin arms + face + magenta dress + purple hair
+    cv2.ellipse(anime, (192, 160), (54, 62), 0, 0, 360, (252, 232, 238), -1)
+    cv2.ellipse(anime, (192, 160), (54, 62), 0, 0, 360, (28, 20, 32), 2)
+    cv2.line(anime, (70, 210), (148, 250), (252, 224, 234), 20)
+    cv2.line(anime, (70, 200), (148, 240), (30, 22, 34), 2)
+    cv2.line(anime, (70, 220), (148, 260), (30, 22, 34), 2)
+    cv2.line(anime, (314, 210), (236, 250), (252, 224, 234), 20)
+    cv2.line(anime, (314, 200), (236, 240), (30, 22, 34), 2)
+    cv2.line(anime, (314, 220), (236, 260), (30, 22, 34), 2)
+    cv2.rectangle(anime, (132, 222), (252, 340), (242, 42, 136), -1)
+    cv2.rectangle(anime, (132, 222), (252, 340), (28, 18, 30), 2)
+    # Crisp dark eye outlines + pink iris + white star catchlights
+    for ex in (168, 216):
+        cv2.circle(anime, (ex, 155), 14, (205, 45, 130), -1)
+        cv2.circle(anime, (ex, 155), 14, (22, 14, 26), 2)
+        cv2.circle(anime, (ex, 155), 4, (255, 255, 255), -1)
+    cv2.ellipse(anime, (192, 192), (14, 7), 0, 10, 170, (28, 18, 26), 2)
+
+    assert _is_lineart_illustration(anime) is True
+    # Smooth photographic gradient must NOT trigger anime illustration auto-detect
+    smooth_photo = _make_rich_test_image(384)
+    assert _is_lineart_illustration(smooth_photo) is False
+
+    profile = default_podiums_profile()
+    timing = TIMING_PRESETS["balanced"]
+    for emode in ("vector_anime", "painterly"):
+        plan = build_paint_plan(
+            anime,
+            StyleConfig(style_mode="anime", fit_mode="contain"),
+            RenderConfig(
+                engine_mode=emode,
+                quality_preset="balanced",
+                max_strokes=1200,
+                num_colors=32,
+                brush_tiers=[0.0423, 0.0170, 0.0056],
+            ),
+            profile,
+            timing,
+        )
+        line_strokes = [s for s in plan.strokes if s.pass_name == "30_lineart"]
+        assert len(line_strokes) >= 12, f"Expected crisp traced anime ink strokes in {emode}, got {len(line_strokes)}"
+        assert plan.stats.ssim_score >= 0.72
